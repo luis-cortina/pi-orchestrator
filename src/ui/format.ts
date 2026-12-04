@@ -1,0 +1,54 @@
+/** Shared presentation helpers for the dashboard and the session view. */
+import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { DisplayStatus, ReportKind, SessionRecord } from "../types.ts";
+
+/** The slice of pi's Theme the UI uses (lets tests pass a tiny fake). */
+export type UiTheme = Pick<Theme, "fg" | "bold">;
+type Color = Parameters<Theme["fg"]>[0];
+
+export const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/** Labels follow AO's status names (frontend i18n "status.*"). */
+const STATUS: Record<DisplayStatus, { label: string; glyph: string; color: Color }> = {
+	starting: { label: "Starting", glyph: "◌", color: "muted" },
+	working: { label: "Working", glyph: "", color: "accent" },
+	needs_input: { label: "Input needed", glyph: "▲", color: "warning" },
+	idle: { label: "Idle", glyph: "●", color: "success" },
+	exited: { label: "Exited", glyph: "✕", color: "error" },
+	terminated: { label: "Terminated", glyph: "✕", color: "dim" },
+};
+
+const REPORT: Record<ReportKind, string> = {
+	checkpoint: "checkpoint",
+	needs_input: "needs input",
+	stuck: "stuck",
+	done: "done",
+};
+
+export function statusLabel(status: DisplayStatus): string {
+	return STATUS[status]?.label ?? status;
+}
+
+/** Coloured "glyph Label"; `frame` animates the working spinner. */
+export function statusText(theme: UiTheme, status: DisplayStatus, frame = 0): string {
+	const s = STATUS[status] ?? { label: status, glyph: "?", color: "muted" as Color };
+	const glyph = status === "working" ? SPINNER[frame % SPINNER.length] : s.glyph;
+	return theme.fg(s.color, `${glyph} ${s.label}`);
+}
+
+export function reportText(theme: UiTheme, rec: SessionRecord): string {
+	const r = rec.lastReport;
+	if (!r) return "";
+	const color: Color = r.kind === "done" ? "success" : r.kind === "checkpoint" ? "muted" : "warning";
+	return theme.fg(color, REPORT[r.kind] ?? r.kind);
+}
+
+export function workerCount(n: number): string {
+	return `${n} worker${n === 1 ? "" : "s"}`;
+}
+
+/** Make arbitrary text safe for a single terminal line (no tabs / control chars). */
+export function sanitize(text: string): string {
+	// eslint-disable-next-line no-control-regex
+	return text.replace(/\t/g, "  ").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+}
