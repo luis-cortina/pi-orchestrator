@@ -16,7 +16,6 @@ import { mountUi } from "./ui/index.ts";
 
 const MODE_ENTRY = "orchestrator-mode";
 const INBOX_MESSAGE = "orchestrator-inbox";
-const STATUS_KEY = "orchestrator";
 /** Read-only built-ins the orchestrator keeps while the mode is on (bash is dropped: not separable). */
 const READ_ONLY_TOOLS = ["read", "grep", "find", "ls"];
 
@@ -38,7 +37,6 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 	let ctxRef: ExtensionContext | undefined;
 	let mode: ModeState = { active: false };
 	let orchestratorIdle = true;
-	let unsubscribeStatus: (() => void) | undefined;
 
 	const manager = () => {
 		const m = facade.current;
@@ -52,17 +50,6 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 		const body = typeof message.content === "string" ? message.content : "";
 		return new Text(`${theme.fg("accent", "⧉ orchestrator inbox")}\n${body.replace(/^Reports since your previous turn:\n\n/, "")}`, 1, 0);
 	});
-
-	const updateStatus = () => {
-		const ctx = ctxRef;
-		if (!ctx?.hasUI) return;
-		const m = facade.current;
-		if (!m?.active) ctx.ui.setStatus(STATUS_KEY, undefined);
-		else {
-			const n = m.list().length;
-			ctx.ui.setStatus(STATUS_KEY, `orchestrator · ${n} worker${n === 1 ? "" : "s"}`);
-		}
-	};
 
 	const persistMode = () => pi.appendEntry(MODE_ENTRY, mode);
 
@@ -113,8 +100,6 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 			m = undefined; // not a git repository: the mode is unavailable
 		}
 		facade.attach(m);
-		unsubscribeStatus?.();
-		unsubscribeStatus = facade.onChange((e) => e.type === "sessions" && updateStatus());
 
 		// restore the mode recorded in this pi session (survives /reload and `pi -c`)
 		mode = { active: false };
@@ -131,13 +116,10 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 				if (ctx.hasUI) ctx.ui.notify((err as Error).message, "warning");
 			}
 		}
-		updateStatus();
 	});
 
 	pi.on("session_shutdown", async () => {
 		const m = facade.current;
-		unsubscribeStatus?.();
-		unsubscribeStatus = undefined;
 		if (m) {
 			await m.shutdown();
 			if (m.active) m.registry.release();
