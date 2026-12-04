@@ -1,0 +1,364 @@
+/**
+ * Worker lifecycle and messaging: spawn / send / report / kill / restore / cleanup / rename.
+ * Implements the Orchestrator facade the UI consumes. Knows nothing about pi's UI.
+ */
+import { existsSync } from "node:fs";
+import type { Orchestrator, OrchestratorChange, ReportKind, SessionRecord, TranscriptItem } from "../types.ts";
+import type { SessionHost, StartOptions, WorkerEvent, WorkerHandle } from "./host.ts";
+import type { Inbox } from "./inbox.ts";
+import { workerPrompt } from "./prompts.ts";
+import { type Registry, validateName } from "./registry.ts";
+import { Transcript, truncate } from "./transcript.ts";
+import * as wt from "./worktree.ts";
+
+export const REPORT_NOTE_MAX = 1000;
+const IDLE_TEXT_MAX = 600;
+
+export interface SpawnOptions {
+	name: string;
+	prompt: string;
+	model?: string;
+	branch?: string;
+	base?: string;
+}
+
+export interface ManagerDeps {
+	registry: Registry;
+	host: SessionHost;
+	inbox: Inbox;
+	/** Worker tool set, bound to a worker id. */
+	workerTools: (id: string) => StartOptions["tools"];
+	/** Orchestrator's current model as "provider/id". */
+	defaultModel: () => string | undefined;
+}
+
+type TurnSource = "orchestrator" | "peer" | "user";
+
+interface Live {
+	handle?: WorkerHandle;
+	transcript: Transcript;
+	/** A report was filed since the last prompt reached the worker. */
+	reported: boolean;
+	/** Who started the current work, undefined when nothing was delivered since the last settle. */
+	source?: TurnSource;
+}
+
+export class Manager implements Orchestrator {
+	active = false;
+	private workers = new Map<string, Live>();
+	private listeners = new Set<(e: OrchestratorChange) => void>();
+
+	private readonly d: ManagerDeps;
+
+	constructor(d: ManagerDeps) {
+		this.d = d;
+		d.registry.onChange((id) => this.emit({ type: "sessions", id }));
+	}
+
+	get registry(): Registry {
+		return this.d.registry;
+	}
+
+	get orchestratorId(): string {
+		return this.d.registry.orchestratorId;
+	}
+
+	// ---- Orchestrator facade ------------------------------------------------------------------
+
+	setActive(on: boolean): void {
+		this.active = on;
+		this.emit({ type: "sessions" });
+	}
+
+	list(opts?: { includeTerminated?: boolean }): SessionRecord[] {
+		const live = this.d.registry.live();
+		if (!opts?.includeTerminated) return live;
+		return [...live, ...this.d.registry.all().filter((r) => r.terminated)];
+	}
+
+	get(id: string): SessionRecord | undefined {
+		return this.d.registry.get(id);
+	}
+
+	byIndex(n: number): SessionRecord | undefined {
+		return this.d.registry.live().find((r) => r.index === n);
+	}
+
+	transcript(id: string): readonly TranscriptItem[] {
+		return this.workers.get(id)?.transcript.items ?? [];
+	}
+
+	onChange(listener: (e: OrchestratorChange) => void): () => void {
+		this.listeners.add(listener);
+		return () => this.listeners.delete(listener);
+	}
+
+	async sendFromUser(id: string, text: string): Promise<void> {
+		this.deliver(id, text, "user");
+	}
+
+	async abort(id: string): Promise<void> {
+		await this.workers.get(id)?.handle?.abort();
+	}
+
+	markViewed(id: string): void {
+		const r = this.get(id);
+		if (r?.unread) this.d.registry.update(id, { unread: 0 });
+	}
+
+	// ---- lifecycle ----------------------------------------------------------------------------
+
+	async spawn(opts: SpawnOptions): Promise<SessionRecord> {
+		const name = validateName(opts.name);
+		if (!opts.prompt?.trim()) throw new Error("prompt is required");
+		const model = opts.model ?? this.d.defaultModel();
+		if (!model) throw new Error("no model: pass model or select one in pi first");
+		const reg = this.d.registry;
+		const id = reg.nextId();
+		const branch = opts.branch ?? `orch/${id}`;
+		const worktreePath = reg.worktreePath(id);
+		await wt.createWorktree(reg.repoRoot, worktreePath, branch, opts.base);
+		const now = Date.now();
+		reg.add({
+			id,
+			index: reg.nextIndex(),
+			name,
+			kind: "worker",
+			branch,
+			worktreePath,
+			model,
+			prompt: opts.prompt,
+			activity: "starting",
+			terminated: false,
+			lastActivityAt: now,
+			createdAt: now,
+			unread: 0,
+		});
+		await this.startSession(id);
+		this.deliver(id, opts.prompt, "orchestrator");
+		return reg.get(id)!;
+	}
+
+	/** Framed message from another session (orchestrator or worker) to a worker or the orchestrator. */
+	async send(from: string, to: string, message: string): Promise<void> {
+		if (!message.trim()) throw new Error("message is required");
+		if (to === this.orchestratorId || to === "orchestrator") {
+			if (from === this.orchestratorId) throw new Error("cannot send a message to yourself");
+			const sender = this.get(from);
+			const live = this.workers.get(from);
+			if (live) live.reported = true; // the worker spoke up: no synthetic idle report needed
+			this.d.inbox.add({ kind: "message", from, name: sender?.name ?? from, text: message, trigger: true });
+			return;
+		}
+		if (to === from) throw new Error("cannot send a message to yourself");
+		this.deliver(to, `[from ${from}] ${message}`, from === this.orchestratorId ? "orchestrator" : "peer");
+	}
+
+	report(id: string, kind: ReportKind, note: string): void {
+		const r = this.mustGet(id);
+		if (note.length > REPORT_NOTE_MAX) throw new Error(`note must be ${REPORT_NOTE_MAX} characters or fewer (got ${note.length})`);
+		const live = this.workers.get(id);
+		if (live) live.reported = true;
+		const sticky = kind === "needs_input" || kind === "stuck";
+		this.d.registry.update(id, {
+			lastReport: { kind, note, at: Date.now() },
+			lastActivityAt: Date.now(),
+			...(sticky ? { activity: "waiting_input" as const } : {}),
+		});
+		this.d.inbox.add({ kind, from: id, name: r.name, text: note, trigger: kind !== "checkpoint" });
+	}
+
+	async kill(id: string): Promise<{ worktreePreserved: boolean; reason?: string }> {
+		const r = this.mustGet(id);
+		await this.stopSession(id);
+		let worktreePreserved = false;
+		let reason: string | undefined;
+		if (r.terminated) {
+			worktreePreserved = wt.worktreeExists(r.worktreePath);
+			reason = "already terminated";
+		} else {
+			reason = await this.keepReason(r);
+			worktreePreserved = reason !== undefined;
+			if (!worktreePreserved) await wt.removeWorktree(this.d.registry.repoRoot, r.worktreePath);
+		}
+		this.d.registry.update(id, { terminated: true, activity: "exited", index: 0, lastActivityAt: Date.now() });
+		return { worktreePreserved, reason };
+	}
+
+	async restore(id: string): Promise<SessionRecord> {
+		const r = this.mustGet(id);
+		if (this.workers.get(id)?.handle) throw new Error(`${id} is already running`);
+		const reg = this.d.registry;
+		if (!wt.worktreeExists(r.worktreePath)) {
+			if (!(await wt.branchExists(reg.repoRoot, r.branch))) throw new Error(`branch ${r.branch} no longer exists; cannot restore ${id}`);
+			await wt.createWorktree(reg.repoRoot, r.worktreePath, r.branch);
+		}
+		const resume = !!r.sessionFile && existsSync(r.sessionFile);
+		reg.update(id, {
+			terminated: false,
+			activity: "starting",
+			index: r.terminated || !r.index ? reg.nextIndex() : r.index,
+			lastActivityAt: Date.now(),
+			...(resume ? {} : { sessionFile: undefined }),
+		});
+		await this.startSession(id);
+		if (!resume) this.deliver(id, r.prompt, "orchestrator");
+		return reg.get(id)!;
+	}
+
+	rename(id: string, name: string): SessionRecord {
+		this.mustGet(id);
+		return this.d.registry.update(id, { name: validateName(name) });
+	}
+
+	/** Remove worktrees of terminated sessions; dirty or shared ones are skipped with a reason. */
+	async cleanup(dryRun = false): Promise<{ removed: string[]; skipped: Array<{ id: string; reason: string }> }> {
+		const removed: string[] = [];
+		const skipped: Array<{ id: string; reason: string }> = [];
+		for (const r of this.d.registry.all()) {
+			if (!r.terminated || !wt.worktreeExists(r.worktreePath)) continue;
+			const reason = await this.keepReason(r);
+			if (reason) {
+				skipped.push({ id: r.id, reason });
+				continue;
+			}
+			if (!dryRun) await wt.removeWorktree(this.d.registry.repoRoot, r.worktreePath);
+			removed.push(r.id);
+		}
+		return { removed, skipped };
+	}
+
+	/** Record + recent transcript + git status, for orch_get. */
+	async describe(id: string, lastN = 20): Promise<{ record: SessionRecord; transcript: TranscriptItem[]; gitStatus: string }> {
+		const record = this.mustGet(id);
+		return {
+			record,
+			transcript: this.transcript(id).slice(-lastN),
+			gitStatus: await wt.statusShort(record.worktreePath).catch((e: Error) => e.message),
+		};
+	}
+
+	/** Pending inbox entries for the orchestrator turn that is starting. */
+	takeInbox(): ReturnType<Inbox["takeForTurn"]> {
+		return this.d.inbox.takeForTurn();
+	}
+
+	/** The orchestrator settled: deliver whatever waited for it. */
+	inboxSettled(): void {
+		this.d.inbox.onSettled();
+	}
+
+	/** Abort and dispose every worker; never removes worktrees. */
+	async shutdown(): Promise<void> {
+		await Promise.all([...this.workers.keys()].map((id) => this.stopSession(id)));
+	}
+
+	// ---- internals ----------------------------------------------------------------------------
+
+	private emit(e: OrchestratorChange): void {
+		for (const l of this.listeners) l(e);
+	}
+
+	private mustGet(id: string): SessionRecord {
+		const r = this.get(id);
+		if (!r) throw new Error(`unknown session ${id}`);
+		return r;
+	}
+
+	/** Why a session's worktree must be kept, or undefined if it may be removed. */
+	private async keepReason(r: SessionRecord): Promise<string | undefined> {
+		const sharedWith = this.d.registry.live().find((o) => o.id !== r.id && o.worktreePath === r.worktreePath);
+		if (sharedWith) return `worktree is in use by ${sharedWith.id}`;
+		if (await wt.isDirty(r.worktreePath)) return "worktree has uncommitted changes";
+		return undefined;
+	}
+
+	private async startSession(id: string): Promise<void> {
+		const r = this.mustGet(id);
+		const reg = this.d.registry;
+		const live: Live = { transcript: new Transcript(), reported: false };
+		this.workers.set(id, live);
+		try {
+			const handle = await this.d.host.start(
+				{
+					id,
+					cwd: r.worktreePath,
+					model: r.model,
+					appendSystemPrompt: workerPrompt({
+						id,
+						orchestratorId: this.orchestratorId,
+						branch: r.branch,
+						worktreePath: r.worktreePath,
+						repoRoot: reg.repoRoot,
+					}),
+					tools: this.d.workerTools(id),
+					sessionDir: reg.sessionsDir,
+					sessionFile: r.sessionFile,
+				},
+				(e) => this.onWorkerEvent(id, e),
+			);
+			live.handle = handle;
+			for (const e of handle.history) live.transcript.apply(e, r.lastActivityAt);
+			reg.update(id, { activity: "idle", sessionFile: handle.sessionFile, lastActivityAt: Date.now() });
+		} catch (err) {
+			live.transcript.apply({ type: "error", message: `failed to start: ${(err as Error).message}` });
+			reg.update(id, { activity: "exited" });
+			throw err;
+		}
+	}
+
+	private async stopSession(id: string): Promise<void> {
+		const live = this.workers.get(id);
+		const handle = live?.handle;
+		if (!live || !handle) return;
+		live.handle = undefined;
+		await Promise.race([handle.abort().catch(() => {}), new Promise((res) => setTimeout(res, 3000))]);
+		handle.dispose();
+		const r = this.get(id);
+		if (r && !r.terminated) this.d.registry.update(id, { activity: "exited", lastActivityAt: Date.now() });
+	}
+
+	/** Deliver text to a worker: start a turn if idle, queue as a follow-up if busy. */
+	private deliver(id: string, text: string, source: TurnSource): void {
+		const r = this.mustGet(id);
+		const live = this.workers.get(id);
+		if (r.terminated) throw new Error(`${id} is terminated; restore it with orch_restore first`);
+		if (!live?.handle || r.activity === "exited") throw new Error(`${id} has exited; restore it with orch_restore first`);
+		live.reported = false;
+		// the orchestrator's (or a peer's) involvement wins over the human's for idle notifications
+		if (live.source !== "orchestrator") live.source = source;
+		this.d.registry.update(id, { activity: "active", lastActivityAt: Date.now() });
+		live.handle.send(text);
+	}
+
+	private onWorkerEvent(id: string, e: WorkerEvent): void {
+		const live = this.workers.get(id);
+		const r = this.get(id);
+		if (!live || !r) return;
+		const reg = this.d.registry;
+		if (live.transcript.apply(e)) {
+			this.emit({ type: "transcript", id });
+			const finished = e.type !== "assistant" || e.done;
+			if (finished && e.type !== "settled") reg.update(id, { unread: r.unread + 1, lastActivityAt: Date.now() });
+		}
+		switch (e.type) {
+			case "run_start":
+				if (r.activity !== "waiting_input" && r.activity !== "active") reg.setActivity(id, "active");
+				break;
+			case "error":
+				if (!live.handle?.isBusy() && r.activity === "active") reg.setActivity(id, "idle");
+				break;
+			case "settled": {
+				if (r.activity !== "waiting_input" && !r.terminated) reg.setActivity(id, "idle");
+				const source = live.source;
+				live.source = undefined;
+				if (!e.aborted && !live.reported && source) {
+					const text = truncate(live.handle?.lastAssistantText()?.trim() || "(no reply)", IDLE_TEXT_MAX);
+					this.d.inbox.add({ kind: "idle", from: id, name: r.name, text, trigger: source !== "user" });
+				}
+				live.reported = false;
+				break;
+			}
+		}
+	}
+}

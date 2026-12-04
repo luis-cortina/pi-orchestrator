@@ -1,0 +1,170 @@
+/**
+ * SessionHost: how worker agent sessions are run. The manager only talks to this interface, so
+ * tests use a scripted fake and a subprocess (`pi --mode rpc`) host could replace the SDK one.
+ */
+import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+
+/** Normalized worker session events (never transcript scraping). */
+export type WorkerEvent =
+	| { type: "run_start" }
+	| { type: "settled"; aborted: boolean }
+	| { type: "user"; text: string }
+	/** Assistant text so far; `done` on the final message. */
+	| { type: "assistant"; text: string; done: boolean; error?: string }
+	| { type: "tool_start"; id: string; name: string; args: unknown }
+	| { type: "tool_end"; id: string; name: string; text: string; isError: boolean }
+	/** A prompt could not be delivered or the session failed. */
+	| { type: "error"; message: string };
+
+export interface StartOptions {
+	id: string;
+	cwd: string;
+	/** "provider/id" */
+	model: string;
+	appendSystemPrompt: string;
+	// biome-ignore lint: tool definitions are heterogeneous
+	tools: ToolDefinition<any, any>[];
+	sessionDir: string;
+	/** Reopen this session file instead of creating a new one. */
+	sessionFile?: string;
+}
+
+export interface WorkerHandle {
+	readonly sessionFile: string | undefined;
+	/** Events replayed from a reopened session file (empty for new sessions). */
+	readonly history: WorkerEvent[];
+	isBusy(): boolean;
+	/** Start a turn when idle, queue as a follow-up when busy. Never throws; failures arrive as "error" events. */
+	send(text: string): void;
+	abort(): Promise<void>;
+	dispose(): void;
+	lastAssistantText(): string | undefined;
+}
+
+export interface SessionHost {
+	start(opts: StartOptions, onEvent: (e: WorkerEvent) => void): Promise<WorkerHandle>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// In-process host: one AgentSession per worker inside the pi process.
+
+type Pi = typeof import("@earendil-works/pi-coding-agent");
+
+function textOf(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.filter((c): c is { type: "text"; text: string } => c?.type === "text")
+		.map((c) => c.text)
+		.join("");
+}
+
+export class SdkSessionHost implements SessionHost {
+	private pi: Promise<Pi> | undefined;
+	private runtime: ReturnType<Pi["ModelRuntime"]["create"]> | undefined;
+	private readonly ctx: () => ExtensionContext | undefined;
+
+	constructor(ctx: () => ExtensionContext | undefined) {
+		this.ctx = ctx;
+	}
+
+	private sdk(): Promise<Pi> {
+		this.pi ??= import("@earendil-works/pi-coding-agent");
+		return this.pi;
+	}
+
+	private async resolveModel(spec: string) {
+		const sdk = await this.sdk();
+		const slash = spec.indexOf("/");
+		if (slash <= 0) throw new Error(`model must be "provider/id", got "${spec}"`);
+		const provider = spec.slice(0, slash);
+		const id = spec.slice(slash + 1);
+		this.runtime ??= sdk.ModelRuntime.create();
+		const runtime = await this.runtime;
+		const model = this.ctx()?.modelRegistry.find(provider, id) ?? runtime.getModel(provider, id);
+		if (!model) throw new Error(`unknown model "${spec}"`);
+		return { model, runtime };
+	}
+
+	async start(opts: StartOptions, onEvent: (e: WorkerEvent) => void): Promise<WorkerHandle> {
+		const sdk = await this.sdk();
+		const { model, runtime } = await this.resolveModel(opts.model);
+		const loader = new sdk.DefaultResourceLoader({
+			cwd: opts.cwd,
+			agentDir: sdk.getAgentDir(),
+			noExtensions: true, // never load this extension (or any other) recursively
+			appendSystemPromptOverride: (base) => [...base, opts.appendSystemPrompt],
+		});
+		await loader.reload();
+		const sessionManager = opts.sessionFile
+			? sdk.SessionManager.open(opts.sessionFile, opts.sessionDir)
+			: sdk.SessionManager.create(opts.cwd, opts.sessionDir);
+		const { session } = await sdk.createAgentSession({
+			cwd: opts.cwd,
+			model,
+			modelRuntime: runtime,
+			thinkingLevel: this.ctx()?.thinkingLevel,
+			resourceLoader: loader,
+			sessionManager,
+			customTools: opts.tools,
+		});
+
+		const history: WorkerEvent[] = [];
+		for (const m of session.messages as Array<{ role: string; content?: unknown; toolName?: string; isError?: boolean; toolCallId?: string }>) {
+			if (m.role === "user") history.push({ type: "user", text: textOf(m.content) });
+			else if (m.role === "assistant") {
+				const text = textOf(m.content);
+				if (text) history.push({ type: "assistant", text, done: true });
+			} else if (m.role === "toolResult")
+				history.push({ type: "tool_end", id: m.toolCallId ?? "", name: m.toolName ?? "tool", text: textOf(m.content), isError: !!m.isError });
+		}
+
+		let busy = false;
+		session.subscribe((e) => {
+			switch (e.type) {
+				case "agent_start":
+					busy = true;
+					onEvent({ type: "run_start" });
+					break;
+				case "agent_settled":
+					busy = false;
+					onEvent({ type: "settled", aborted: e.aborted });
+					break;
+				case "message_start":
+					if (e.message.role === "user") onEvent({ type: "user", text: textOf(e.message.content) });
+					break;
+				case "message_update":
+					if (e.message.role === "assistant") onEvent({ type: "assistant", text: textOf(e.message.content), done: false });
+					break;
+				case "message_end":
+					if (e.message.role === "assistant")
+						onEvent({ type: "assistant", text: textOf(e.message.content), done: true, error: e.message.errorMessage });
+					break;
+				case "tool_execution_start":
+					onEvent({ type: "tool_start", id: e.toolCallId, name: e.toolName, args: e.args });
+					break;
+				case "tool_execution_end":
+					onEvent({ type: "tool_end", id: e.toolCallId, name: e.toolName, text: textOf(e.result?.content), isError: e.isError });
+					break;
+			}
+		});
+
+		return {
+			sessionFile: session.sessionFile,
+			history,
+			isBusy: () => busy || session.isStreaming,
+			send(text) {
+				busy = true;
+				session
+					.prompt(text, { streamingBehavior: "followUp", expandPromptTemplates: false })
+					.catch((err: unknown) => {
+						busy = session.isStreaming;
+						onEvent({ type: "error", message: err instanceof Error ? err.message : String(err) });
+					});
+			},
+			abort: () => session.abort(),
+			dispose: () => session.dispose(),
+			lastAssistantText: () => session.getLastAssistantText(),
+		};
+	}
+}
