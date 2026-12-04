@@ -1,0 +1,92 @@
+/**
+ * THE CONTRACT between the orchestrator core (src/core) and the UI (src/ui).
+ *
+ * The UI imports only from this file. Core may add to it, but must not change or remove
+ * existing members without telling the UI side.
+ */
+
+export type SessionKind = "orchestrator" | "worker";
+
+/** Raw, event-driven activity of a worker session. */
+export type Activity = "starting" | "active" | "idle" | "waiting_input" | "exited";
+
+/** What the dashboard shows. Derived: terminated > needs_input > working > idle > exited. */
+export type DisplayStatus = "starting" | "working" | "needs_input" | "idle" | "exited" | "terminated";
+
+export type ReportKind = "checkpoint" | "needs_input" | "stuck" | "done";
+
+export interface SessionReport {
+	kind: ReportKind;
+	note: string;
+	at: number;
+}
+
+export interface SessionRecord {
+	/** "<prefix>-<n>", per-project counter; prefix = first 12 chars of the repo name. */
+	id: string;
+	/** 1-based dashboard slot, stable while the session is live. 0 once terminated. */
+	index: number;
+	/** Display label, <= 100 chars. */
+	name: string;
+	kind: SessionKind;
+	branch: string;
+	worktreePath: string;
+	/** "provider/id" */
+	model: string;
+	/** Initial task. */
+	prompt: string;
+	activity: Activity;
+	terminated: boolean;
+	status: DisplayStatus;
+	lastReport?: SessionReport;
+	lastActivityAt: number;
+	createdAt: number;
+	/** Worker session file, used by restore. */
+	sessionFile?: string;
+	/** Transcript events since the user last viewed this session. */
+	unread: number;
+}
+
+/** One rendered line-group in the session view. */
+export interface TranscriptItem {
+	role: "user" | "assistant" | "tool" | "system";
+	text: string;
+	toolName?: string;
+	isError?: boolean;
+	at: number;
+	/** True while an assistant message or tool call is still streaming / running. */
+	streaming?: boolean;
+}
+
+/**
+ * Change notification.
+ * - "sessions": the session list or any record changed (status, report, unread, name...),
+ *   and also when orchestrator mode is switched on or off.
+ * - "transcript": the transcript of session `id` changed.
+ */
+export interface OrchestratorChange {
+	type: "sessions" | "transcript";
+	id?: string;
+}
+
+/** Facade exported by core: the ONLY thing src/ui imports (besides pi itself). */
+export interface Orchestrator {
+	/** Is /orchestrator mode on. */
+	readonly active: boolean;
+	/** Live sessions sorted by index; terminated ones are appended when includeTerminated. */
+	list(opts?: { includeTerminated?: boolean }): SessionRecord[];
+	get(id: string): SessionRecord | undefined;
+	/** Live session in dashboard slot n (1-based). */
+	byIndex(n: number): SessionRecord | undefined;
+	transcript(id: string): readonly TranscriptItem[];
+	/** Returns an unsubscribe function. */
+	onChange(listener: (e: OrchestratorChange) => void): () => void;
+	/** The human typing in a session view: delivered unframed; queued as a follow-up if busy. */
+	sendFromUser(id: string, text: string): Promise<void>;
+	/** Abort the worker's current turn (no-op when idle). */
+	abort(id: string): Promise<void>;
+	/** Reset the unread counter. */
+	markViewed(id: string): void;
+	/** Abort + dispose, remove a clean worktree, keep the branch, mark terminated. */
+	kill(id: string): Promise<{ worktreePreserved: boolean }>;
+}
