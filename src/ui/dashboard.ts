@@ -2,13 +2,13 @@
  * Dashboard: a belowEditor widget with one small bordered box per live worker.
  *
  *   ╭ 1 ●2 ──────────────╮ ╭ 2 ─────────────────╮
- *   │ fix login bug      │ │ write docs         │
+ *   │ fix login bug  #7✓ │ │ write docs         │
  *   │ ⠋ Working     done │ │ ▲ Input needed     │
  *   ╰────────────────────╯ ╰────────────────────╯
  */
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Orchestrator, SessionRecord } from "../types.ts";
-import { reportText, sanitize, statusText, type UiTheme } from "./format.ts";
+import { prText, reportText, sanitize, statusText, type UiTheme } from "./format.ts";
 
 export const BOX_WIDTH = 24;
 const MIN_BOX_WIDTH = 16;
@@ -37,7 +37,9 @@ export function renderBox(theme: UiTheme, rec: SessionRecord, w: number, frame: 
 	const shownTitle = truncateToWidth(title, w - 2, "…");
 	const top = b("╭") + shownTitle + b("─".repeat(Math.max(0, w - 2 - visibleWidth(shownTitle))) + "╮");
 
-	const name = fit(sanitize(rec.name), inner);
+	const pr = prText(theme, rec);
+	const prW = visibleWidth(pr);
+	const name = pr && inner - prW >= 6 ? fit(sanitize(rec.name), inner - prW - 1) + " " + pr : fit(sanitize(rec.name), inner);
 
 	const status = statusText(theme, rec.status, frame);
 	const report = reportText(theme, rec);

@@ -5,7 +5,8 @@
 import { existsSync } from "node:fs";
 import type { Orchestrator, OrchestratorChange, QueuedMessage, ReportKind, SessionRecord, TranscriptItem } from "../types.ts";
 import type { SessionHost, StartOptions, WorkerEvent, WorkerHandle } from "./host.ts";
-import type { Inbox } from "./inbox.ts";
+import type { Inbox, InboxEntry } from "./inbox.ts";
+import type { PrObserverTarget } from "./pr-observer.ts";
 import { workerPrompt } from "./prompts.ts";
 import { type Registry, validateName } from "./registry.ts";
 import { Transcript, truncate } from "./transcript.ts";
@@ -22,7 +23,12 @@ export interface SpawnOptions {
 	model?: string;
 	branch?: string;
 	base?: string;
+	/** Push the branch and open a PR when done. Default: deps.publishDefault(). */
+	publish?: boolean;
 }
+
+/** Prefix of PR feedback-loop messages to workers (CI failures, conflicts, base updates). */
+export const SYSTEM_FRAME = "[from orchestrator system]";
 
 export interface ManagerDeps {
 	registry: Registry;
@@ -32,9 +38,12 @@ export interface ManagerDeps {
 	workerTools: (id: string) => StartOptions["tools"];
 	/** Orchestrator's current model as "provider/id". */
 	defaultModel: () => string | undefined;
+	/** Publishing default for new workers: GitHub origin + authenticated gh. Default false. */
+	publishDefault?: () => Promise<boolean>;
 }
 
-type TurnSource = "orchestrator" | "peer" | "user";
+/** Who started a worker turn. "system" = the PR feedback loop (its idle notes do not wake the orchestrator). */
+type TurnSource = "orchestrator" | "peer" | "user" | "system";
 
 /** A message as handed to the host (`wire`, framed) and as shown to the human (`msg`). */
 interface Sent {
@@ -55,7 +64,7 @@ interface Live {
 	queued: Sent[];
 }
 
-export class Manager implements Orchestrator {
+export class Manager implements Orchestrator, PrObserverTarget {
 	active = false;
 	private workers = new Map<string, Live>();
 	private listeners = new Set<(e: OrchestratorChange) => void>();
@@ -73,6 +82,10 @@ export class Manager implements Orchestrator {
 
 	get orchestratorId(): string {
 		return this.d.registry.orchestratorId;
+	}
+
+	get repoRoot(): string {
+		return this.d.registry.repoRoot;
 	}
 
 	// ---- Orchestrator facade ------------------------------------------------------------------
@@ -168,7 +181,9 @@ export class Manager implements Orchestrator {
 		const branch = opts.branch ?? `orch/${id}`;
 		const worktreePath = reg.worktreePath(id);
 		const newBranch = !(await wt.branchExists(reg.repoRoot, branch));
-		await wt.createWorktree(reg.repoRoot, worktreePath, branch, opts.base);
+		const startPoint = opts.base ?? (await wt.defaultBase(reg.repoRoot));
+		const publish = opts.publish ?? ((await this.d.publishDefault?.().catch(() => false)) || false);
+		await wt.createWorktree(reg.repoRoot, worktreePath, branch, startPoint);
 		const now = Date.now();
 		reg.add({
 			id,
@@ -184,6 +199,8 @@ export class Manager implements Orchestrator {
 			lastActivityAt: now,
 			createdAt: now,
 			unread: 0,
+			base: await wt.prBaseFor(reg.repoRoot, startPoint),
+			publish,
 		});
 		try {
 			await this.startSession(id);
@@ -335,6 +352,39 @@ export class Manager implements Orchestrator {
 		this.d.registry.flush();
 	}
 
+	// ---- PR feedback loop (PrObserverTarget) ----------------------------------------------------
+
+	isOwner(): boolean {
+		return this.d.registry.isOwner();
+	}
+
+	prWorkers(): SessionRecord[] {
+		return this.d.registry.live().filter((r) => r.kind === "worker");
+	}
+
+	canNudge(id: string, urgent = false): boolean {
+		const r = this.get(id);
+		if (!r || r.terminated || !this.workers.get(id)?.handle) return false;
+		if (r.activity === "exited" || r.activity === "starting") return false;
+		return urgent || r.activity !== "waiting_input";
+	}
+
+	nudge(id: string, text: string): void {
+		this.deliver(id, `${SYSTEM_FRAME} ${text}`, "system", { text, from: "orchestrator", fromId: "orchestrator system", at: Date.now() });
+	}
+
+	notifyOrchestrator(entry: InboxEntry): void {
+		this.d.inbox.add(entry);
+	}
+
+	updatePr(id: string, patch: Pick<SessionRecord, "pr" | "prFeedback">): void {
+		if (this.get(id)) this.d.registry.update(id, patch);
+	}
+
+	remoteBranchSha(branch: string): Promise<string | undefined> {
+		return wt.remoteBranchSha(this.d.registry.repoRoot, branch);
+	}
+
 	// ---- internals ----------------------------------------------------------------------------
 
 	private emit(e: OrchestratorChange): void {
@@ -372,6 +422,8 @@ export class Manager implements Orchestrator {
 						branch: r.branch,
 						worktreePath: r.worktreePath,
 						repoRoot: reg.repoRoot,
+						publish: !!r.publish,
+						base: r.base,
 					}),
 					tools: this.d.workerTools(id),
 					sessionDir: reg.sessionsDir,
@@ -411,7 +463,9 @@ export class Manager implements Orchestrator {
 		if (!live?.handle || r.activity === "exited") throw new Error(`${id} has exited; restore it with orch_restore first`);
 		live.reported = false;
 		// the orchestrator's (or a peer's) involvement wins over the human's for idle notifications
-		if (live.source !== "orchestrator") live.source = source;
+		// a system (PR feedback) nudge never replaces who started the work it is queued behind
+		if (source === "system") live.source ??= "system";
+		else if (live.source !== "orchestrator") live.source = source;
 		this.d.registry.update(id, { activity: "active", lastActivityAt: Date.now() });
 		live.outbox.push({ wire: text, msg });
 		if (live.outbox.length > OUTBOX_MAX) live.outbox.splice(0, live.outbox.length - OUTBOX_MAX);
@@ -458,7 +512,7 @@ export class Manager implements Orchestrator {
 				live.source = undefined;
 				if (!e.aborted && !live.reported && source) {
 					const text = truncate(live.handle?.lastAssistantText()?.trim() || "(no reply)", IDLE_TEXT_MAX);
-					this.d.inbox.add({ kind: "idle", from: id, name: r.name, text, trigger: source !== "user" });
+					this.d.inbox.add({ kind: "idle", from: id, name: r.name, text, trigger: source !== "user" && source !== "system" });
 				}
 				live.reported = false;
 				// anything handed over but neither queued nor delivered by now was never accepted (send failed)

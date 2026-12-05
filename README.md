@@ -21,6 +21,9 @@ pi install /path/to/pi-orchestrator  # or install it
 `package.json` declares `"pi": {"extensions": ["./src/index.ts"]}`; pi loads the TypeScript directly.
 Run pi inside a git repository; outside one, the mode is unavailable.
 
+Pull-request tracking needs the [GitHub CLI](https://cli.github.com) (`gh`) on `PATH` and authenticated
+(`gh auth login`), and a GitHub `origin`. Without them everything else works; workers just commit locally.
+
 ## Using it
 
 | Command | |
@@ -53,9 +56,9 @@ claim is kept while this process still runs workers, even after `/orchestrator o
 
 | Tool | |
 |---|---|
-| `orch_spawn {name, prompt, model?, branch?, base?}` | new worktree + branch `orch/<id>` (from origin HEAD, else the main checkout's branch), start the worker, deliver the prompt. Default model = the orchestrator's. |
-| `orch_list {includeTerminated?}` | id, name, status, branch, last report, age |
-| `orch_get {id}` | record, recent transcript, `git status` of the worktree |
+| `orch_spawn {name, prompt, model?, branch?, base?, publish?}` | new worktree + branch `orch/<id>` (from origin HEAD, else the main checkout's branch), start the worker, deliver the prompt. Default model = the orchestrator's. `publish`: see below. |
+| `orch_list {includeTerminated?}` | id, name, status, branch, PR (number, CI, mergeability), last report, age |
+| `orch_get {id}` | record (with its PR), recent transcript, `git status` of the worktree |
 | `orch_send {id, message}` | `[from <id>] message`; starts a turn if idle, queued as a follow-up if busy (shown in the worker's session view until delivered); refused for exited/terminated workers |
 | `orch_kill {id}` | abort + dispose, remove the worktree if clean (a dirty one is kept), never delete the branch |
 | `orch_restore {id}` | re-attach the worktree, resume the saved session file (or restart the saved task) |
@@ -71,6 +74,55 @@ Reports are batched like AO's: everything that arrives while the orchestrator is
 `Reports since your previous turn:` envelope. `needs_input`, `stuck`, `done` and messages start an
 orchestrator turn when it is idle; `checkpoint` rides along with the next turn. A worker that goes idle
 after orchestrator-sent work without reporting produces a synthetic `[idle]` entry with its last reply.
+
+### Pull requests and CI (the PR feedback loop)
+
+Like AO, the extension never opens a PR itself: the worker does, and the extension observes and feeds back.
+
+- **Publishing.** `orch_spawn` takes `publish?: boolean`. It defaults to true when `origin` is on GitHub and
+  `gh auth status` succeeds, false otherwise. A publishing worker is told to commit, push its branch
+  (`git push -u origin <branch>`), open a PR against the base branch with `gh pr create` (or push again to
+  update an existing one), and put the PR URL in its `done` report. It must never push to the base branch,
+  never merge, and never force-push, except `--force-with-lease` on its own branch after a rebase. With
+  `publish: false` the worker keeps the local-only rule (commit, no push, no PR). The PR targets the branch
+  the worker started from (`origin/<x>` → `x`, or a local/origin branch name). A sha, a tag, another
+  remote's branch or `HEAD` falls back to the repository's default branch.
+- **Tracking.** While the mode is on and this process owns the repository, every 30 s the extension looks up
+  the PR of each live worker whose branch has been pushed (`refs/remotes/origin/<branch>`), by head branch
+  with `gh pr list --head <branch> --json ...`. Only PRs from this repository's own branch count; a fork's
+  PR with the same head branch name is ignored. A merged or closed PR is not polled again unless new
+  commits are pushed to the branch, and then a new PR for it is picked up. The `pr` on the session record keeps the number, url,
+  state, head sha, CI (`none | pending | passing | failing`), mergeability (`mergeable | conflicting | unknown`),
+  whether it is behind its base, and the review decision. `orch_list`, `orch_get` and `/orchestrator status`
+  show it, and the dashboard box shows a compact marker: `#12✓` passing, `#12✗` failing, `#12…` pending,
+  `⚠` conflicting, `#12 merged`.
+- **Orchestrator reports** (inbox entries `[pr]`, same envelope as worker reports) go out when a worker's PR
+  is first seen, when CI turns green on the current head, and when the PR is merged or closed.
+- **CI failing** on the PR's current head: the worker gets AO's CI message (failed check and status,
+  failure URL, the last 20 lines of the failed job log from `gh run view --job <id> --log-failed`, "Fix the
+  issues and push again." and the PR URL). It is framed `[from orchestrator system] ...` and delivered like
+  `orch_send` (a turn if idle, a queued follow-up if busy, never an interrupt). It is re-sent only when the
+  failure changes (check name + head sha + status + log tail; persisted, so this survives a restart).
+  At most 5 CI nudges are sent per PR; after that the orchestrator gets a `[stuck]` report saying CI keeps
+  failing on that PR. The budget starts over when CI goes green on a head.
+- **Merge conflicts**: AO's message ("There are merge conflicts on PR #N ... Rebase onto the base branch
+  and resolve them."), once per conflict, re-armed when GitHub reports the PR mergeable again.
+- **Behind base** (and not conflicting): one message per base-branch head telling the worker to merge
+  `origin/<base>` into its branch (preferred) or rebase, and push without force unless it rebased.
+  By default "behind" means GitHub's `BEHIND` merge state, which GitHub reports only when branch
+  protection requires up-to-date branches. Set `PI_ORCHESTRATOR_BEHIND_BASE=compare` to also nudge PRs that
+  are merely behind, using `gh api repos/{owner}/{repo}/compare/<base>...<head>` (one call per new sha pair).
+- **Publish off.** A worker spawned with `publish: false` is never told to push. If it still has a PR,
+  the feedback above goes to the orchestrator as a `[pr]` report instead.
+- **Holds.** Nudges wait while the worker is exited, terminated, starting or waiting on input; they fire on
+  a later poll once it can take work. This is checked again after the CI log fetch. A delivery that fails
+  because the worker just exited is held, not counted as a gh error. Notes and nudges already sent are
+  recorded even when a later step of the same poll fails (e.g. a rate-limited log fetch). As in AO, the conflict nudge also reaches a worker waiting on input.
+- **gh errors** back the poll off (30 s doubling to 10 min, shown in `/orchestrator status`, no
+  notifications). A missing or unauthenticated `gh` (or no GitHub remote) disables tracking for the pi
+  session with one notice.
+
+`PI_ORCHESTRATOR_PR_POLL_MS` overrides the 30 s poll interval (the smoke test uses it).
 
 ### Keys
 
@@ -107,10 +159,13 @@ npm run typecheck  # tsc --noEmit against pi 1.7.0's shipped types
 npm run smoke      # end-to-end with real pi + a real model; costs tokens
 ```
 
-`npm run smoke` creates a temp repo and state home, drives `pi --mode rpc -e src/index.ts`, turns the mode
-on, asks for one worker that commits a file, waits for its `done` report in the orchestrator session,
-checks worktree, branch, commit and registry, kills the worker and checks the worktree is gone and the
-branch kept. Model: `SMOKE_MODEL` (default `openai-codex/gpt-6-luna`; any cheap tool-capable model works).
+`npm run smoke` creates a temp repo with a local bare repository as `origin` and a temp state home, puts a
+fake `gh` (`test/smoke/fake-gh`, canned JSON, never contacts GitHub) first on `PATH`, drives
+`pi --mode rpc -e src/index.ts`, turns the mode on, and asks for one publishing worker that commits a file,
+pushes, opens a PR with the fake `gh` and reports `done`. It then flips the fake PR between pending,
+failing, conflicting and passing and checks that the orchestrator receives the PR-seen and CI-green reports
+and the worker receives the CI and merge-conflict messages, each once. Finally it checks worktree, branch,
+commit and registry, kills the worker, and checks that the worktree is gone and the branch kept. Model: `SMOKE_MODEL` (default `openai-codex/gpt-6-luna`; any cheap tool-capable model works).
 
 Layout: `src/types.ts` is the contract between core and UI; `src/core/` is UI-free (registry, worktree,
 host, manager, inbox, prompts, tools, transcript); `src/ui/` is the dashboard, session view and keys.
@@ -130,6 +185,22 @@ host, manager, inbox, prompts, tools, transcript); `src/ui/` is the dashboard, s
   worker its last work. After a turn the human drove from the session view, the idle note waits for the
   orchestrator's next turn instead of starting one.
 - **Repeated identical `stuck` reports** are coalesced into one entry with a repeat count (AO behaviour).
+- **PR discovery** uses the local remote-tracking ref `refs/remotes/origin/<branch>` (updated by the
+  worker's `git push` from its worktree) instead of AO's per-repository PR listing. A branch pushed some
+  other way is found once a `git fetch` updates that ref, and a PR whose branch was deleted on the remote
+  stays tracked. Only same-repository PRs are matched (head branch name, exact).
+- **Stacked PRs.** AO exempts PRs stacked on an open parent from the conflict nudge and matches
+  `<branch>/...` child branches; workers here have one branch and one PR, so neither applies.
+- **Behind base** is not in AO's reactions (AO only displays it). Here it acts on GitHub's `BEHIND` merge
+  state, plus a `gh api .../compare` check (`behind_by`, cached per sha pair) when
+  `PI_ORCHESTRATOR_BEHIND_BASE=compare` is set.
+- **CI log tails** come from `gh run view --job <id> --log-failed` (GitHub Actions checks only; other
+  providers' checks get the failure URL without a tail). gh's `job\tstep\ttimestamp` prefixes are stripped.
+- **CI repair budget** (5 per PR, reset when CI goes green, then a `[stuck]` report) is not in AO; AO's CI
+  nudge has no cap.
+- **Publish off** workers get no PR feedback; it goes to the orchestrator instead (AO has no such mode).
+- **Feedback framing.** PR feedback is framed `[from orchestrator system] ...` and the turns it starts do
+  not produce `[idle]` notes that wake the orchestrator.
 - **Workers load no extensions** (this avoids loading the orchestrator recursively). Their model is
   looked up in the main session's model registry, then pi's catalogue; providers that only exist
   through an extension may not be usable by workers.

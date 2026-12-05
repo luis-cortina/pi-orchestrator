@@ -30,7 +30,20 @@ export function age(ms: number, now = Date.now()): string {
 	return `${Math.floor(s / 86400)}d`;
 }
 
-/** Plain-text table: id, name, status, branch, last report, age since last activity. */
+/** Compact PR summary: "#12 ci:failing conflicting", "#12 merged", "-" when there is no PR. */
+export function prSummary(pr: SessionRecord["pr"]): string {
+	if (!pr) return "-";
+	if (pr.state !== "open") return `#${pr.number} ${pr.state}`;
+	const parts = [`#${pr.number}`];
+	if (pr.draft) parts.push("draft");
+	parts.push(`ci:${pr.ci}`);
+	parts.push(pr.mergeable);
+	if (pr.behindBase) parts.push("behind");
+	if (pr.reviewDecision !== "none") parts.push(pr.reviewDecision);
+	return parts.join(" ");
+}
+
+/** Plain-text table: id, name, status, branch, PR, last report, age since last activity. */
 export function formatTable(records: SessionRecord[], now = Date.now()): string {
 	if (!records.length) return "no workers";
 	const rows = records.map((r) => [
@@ -39,10 +52,11 @@ export function formatTable(records: SessionRecord[], now = Date.now()): string 
 		r.name,
 		r.status,
 		r.branch,
+		prSummary(r.pr),
 		r.lastReport ? `${r.lastReport.kind}: ${r.lastReport.note.replace(/\s+/g, " ").slice(0, 60)}` : "-",
 		age(r.lastActivityAt, now),
 	]);
-	const head = ["#", "id", "name", "status", "branch", "last report", "age"];
+	const head = ["#", "id", "name", "status", "branch", "pr", "last report", "age"];
 	const widths = head.map((h, i) => Math.max(h.length, ...rows.map((row) => row[i].length)));
 	const line = (cells: string[]) =>
 		cells
@@ -79,16 +93,25 @@ export function orchestratorTools(manager: () => Manager): AnyTool[] {
 				model: Type.Optional(Type.String({ description: "provider/id; defaults to the orchestrator's model" })),
 				branch: Type.Optional(Type.String({ description: "Branch name; default orch/<id>. An existing branch is checked out." })),
 				base: Type.Optional(Type.String({ description: "Base ref for a new branch; default origin HEAD or the main checkout's branch" })),
+				publish: Type.Optional(
+					Type.Boolean({
+						description:
+							"When done, the worker pushes its branch and opens (or updates) a PR against the base with gh; CI and conflicts are then fed back to it. Default true when origin is GitHub and gh is authenticated; false = local commits only.",
+					}),
+				),
 			}),
 			async execute(_id, p) {
 				const r = await m.spawn(p);
-				return ok(`spawned ${r.id} "${r.name}" on ${r.branch} at ${r.worktreePath} (model ${r.model})`, { id: r.id });
+				return ok(
+					`spawned ${r.id} "${r.name}" on ${r.branch} at ${r.worktreePath} (model ${r.model}; ${r.publish ? `publishes a PR against ${r.base ?? "the default branch"}` : "local commits only"})`,
+					{ id: r.id },
+				);
 			},
 		}),
 		tool({
 			name: "orch_list",
 			label: "List workers",
-			description: "List worker sessions: id, name, status, branch, last report, age since last activity.",
+			description: "List worker sessions: id, name, status, branch, PR (number, CI, mergeability), last report, age since last activity.",
 			promptSnippet: "List worker sessions and their status",
 			parameters: Type.Object({ includeTerminated: Type.Optional(Type.Boolean()) }),
 			async execute(_id, p) {
@@ -98,14 +121,16 @@ export function orchestratorTools(manager: () => Manager): AnyTool[] {
 		tool({
 			name: "orch_get",
 			label: "Get worker",
-			description: "Full record of one session, its recent transcript and `git status --short` of its worktree.",
+			description: "Full record of one session (including its PR: number, url, CI, mergeability), its recent transcript and `git status --short` of its worktree.",
 			promptSnippet: "Inspect one worker: record, recent transcript, git status",
 			parameters: Type.Object({ id: Type.String() }),
 			async execute(_id, p) {
 				const d = await m.describe(p.id);
 				const transcript = d.transcript.map((t) => `${t.role}${t.toolName ? `(${t.toolName})` : ""}: ${t.text.slice(0, 400)}`).join("\n");
+				const { prFeedback: _fb, ...record } = d.record;
+				const pr = d.record.pr ? `\n\npr: ${prSummary(d.record.pr)} ${d.record.pr.url}` : "";
 				return ok(
-					`${JSON.stringify(d.record, null, 2)}\n\ngit status:\n${d.gitStatus}\n\nrecent transcript:\n${transcript || "(empty)"}`,
+					`${JSON.stringify(record, null, 2)}${pr}\n\ngit status:\n${d.gitStatus}\n\nrecent transcript:\n${transcript || "(empty)"}`,
 				);
 			},
 		}),
