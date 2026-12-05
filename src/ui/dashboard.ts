@@ -1,20 +1,29 @@
 /**
- * Dashboard: a belowEditor widget with one small bordered box per live worker.
+ * Dashboard: a belowEditor widget listing live workers top to bottom in a narrow panel at the
+ * left edge, one line per worker, like a sidebar session list.
  *
- *   ╭ 1 ●2 ──────────────╮ ╭ 2 ─────────────────╮
- *   │ fix login bug      │ │ write docs         │
- *   │ ⠋ Working     done │ │ ▲ Input needed     │
- *   ╰────────────────────╯ ╰────────────────────╯
+ *   ╭ workers · 3 ─────────────────────────────╮
+ *   │ 1 ⠋ fix login bug                done ●2 │
+ *   │ 2 ▲ write docs               needs input │
+ *   │ 3 ● bump deps                            │
+ *   ╰──────────────────────────────────────────╯
+ *
+ * pi 1.7.0 has no supported way to put a column beside the chat (widgets, header, footer and editor
+ * get the full width; overlays draw on top of the chat), so this is the left-aligned list, not a
+ * true sidebar.
  */
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Orchestrator, SessionRecord } from "../types.ts";
-import { reportText, sanitize, statusText, type UiTheme } from "./format.ts";
+import { reportText, sanitize, statusGlyph, type UiTheme } from "./format.ts";
 
-export const BOX_WIDTH = 24;
-const MIN_BOX_WIDTH = 16;
-/** Keep the widget from swallowing the screen: at most this many rows of boxes. */
-export const MAX_ROWS = 3;
-const GAP = " ";
+/** Panel width on wide terminals; narrower terminals use their full width. */
+export const PANEL_WIDTH = 44;
+/** Below this width the border is dropped and rows use the whole width. */
+const MIN_BOXED_WIDTH = 16;
+/** Keep the widget from swallowing the screen: at most this many worker rows (incl. "+N more"). */
+export const MAX_ROWS = 8;
+/** Below this many name columns the report/unread column is dropped. */
+const MIN_NAME = 8;
 const SPIN_MS = 120;
 
 export const EMPTY_TEXT = "no workers — ask the orchestrator to spawn one";
@@ -28,52 +37,47 @@ function fit(text: string, width: number): string {
 	return truncateToWidth(text, Math.max(0, width), "…", true);
 }
 
-/** Render one box as 4 lines of exactly `w` columns. */
-export function renderBox(theme: UiTheme, rec: SessionRecord, w: number, frame: number): string[] {
-	const b = (s: string) => theme.fg("border", s);
-	const inner = w - 4; // "│ " + content + " │"
-	const unread = rec.unread > 0 ? " " + theme.fg("accent", `●${rec.unread > 99 ? "99+" : rec.unread}`) : "";
-	const title = ` ${theme.bold(String(rec.index))}${unread} `;
-	const shownTitle = truncateToWidth(title, w - 2, "…");
-	const top = b("╭") + shownTitle + b("─".repeat(Math.max(0, w - 2 - visibleWidth(shownTitle))) + "╮");
-
-	const name = fit(sanitize(rec.name), inner);
-
-	const status = statusText(theme, rec.status, frame);
+/** One worker as exactly `w` columns: "slot glyph name …… report ●unread". */
+export function renderRow(theme: UiTheme, rec: SessionRecord, w: number, frame: number): string {
+	const head = `${theme.bold(String(rec.index))} ${statusGlyph(theme, rec.status, frame)} `;
+	const unread = rec.unread > 0 ? theme.fg("accent", `●${rec.unread > 99 ? "99+" : rec.unread}`) : "";
 	const report = reportText(theme, rec);
-	const gap = inner - visibleWidth(status) - visibleWidth(report);
-	const statusLine = report && gap >= 1 ? status + " ".repeat(gap) + report : fit(status, inner);
-
-	return [
-		top,
-		b("│") + " " + name + " " + b("│"),
-		b("│") + " " + fit(statusLine, inner) + " " + b("│"),
-		b("╰" + "─".repeat(w - 2) + "╯"),
-	];
+	const name = sanitize(rec.name);
+	// Widest tail that still leaves MIN_NAME columns for the name: report + unread, then unread alone.
+	for (const tail of [[report, unread].filter(Boolean).join(" "), unread]) {
+		if (!tail) continue;
+		const nameW = w - visibleWidth(head) - visibleWidth(tail) - 1;
+		if (nameW >= MIN_NAME) return head + fit(name, nameW) + " " + tail;
+	}
+	return fit(head + name, w);
 }
 
-/** Pure render: boxes laid out left-to-right, wrapping to as many rows as needed. */
+/** Pure render: a left-aligned vertical list, capped at MAX_ROWS rows. */
 export function renderDashboard(theme: UiTheme, workers: SessionRecord[], width: number, frame = 0): string[] {
 	if (width <= 0) return [];
 	if (workers.length === 0) return [truncateToWidth(theme.fg("dim", EMPTY_TEXT), width)];
-	if (width < 8) {
-		// Too narrow for boxes: one compact line per worker.
-		return workers.map((w) => truncateToWidth(`${w.index} ${w.name}`, width));
-	}
-	// Shrink boxes (down to MIN_BOX_WIDTH) so narrow terminals still fit two per row.
-	const boxW = Math.min(width, Math.max(MIN_BOX_WIDTH, Math.min(BOX_WIDTH, Math.floor((width - GAP.length) / 2))));
-	const perRow = Math.max(1, Math.floor((width + GAP.length) / (boxW + GAP.length)));
-	const shown = workers.length > perRow * MAX_ROWS ? workers.slice(0, perRow * MAX_ROWS - 1) : workers;
-	const lines: string[] = [];
-	for (let i = 0; i < shown.length; i += perRow) {
-		const boxes = shown.slice(i, i + perRow).map((w) => renderBox(theme, w, boxW, frame));
-		for (let row = 0; row < 4; row++) lines.push(boxes.map((box) => box[row]).join(GAP));
-	}
+
+	const shown = workers.length > MAX_ROWS ? workers.slice(0, MAX_ROWS - 1) : workers;
 	const hidden = workers.slice(shown.length);
-	if (hidden.length) {
-		const more = `+${hidden.length} more: ${hidden.map((w) => `${w.index} ${w.name}`).join(" · ")}  (/agent <n>)`;
-		lines.push(truncateToWidth(theme.fg("dim", sanitize(more)), width));
+	const more = hidden.length
+		? `+${hidden.length} more: ${hidden.map((w) => `${w.index} ${sanitize(w.name)}`).join(" · ")}`
+		: "";
+
+	if (width < MIN_BOXED_WIDTH) {
+		const lines = shown.map((w) => renderRow(theme, w, width, frame));
+		if (more) lines.push(fit(theme.fg("dim", more), width));
+		return lines;
 	}
+
+	const w = Math.min(width, PANEL_WIDTH);
+	const inner = w - 4; // "│ " + content + " │"
+	const b = (s: string) => theme.fg("border", s);
+	const title = truncateToWidth(` workers · ${workers.length} `, w - 3, "…");
+	const lines = [b("╭") + theme.fg("muted", title) + b("─".repeat(Math.max(0, w - 2 - visibleWidth(title))) + "╮")];
+	const row = (content: string) => b("│") + " " + content + " " + b("│");
+	for (const rec of shown) lines.push(row(renderRow(theme, rec, inner, frame)));
+	if (more) lines.push(row(fit(theme.fg("dim", more), inner)));
+	lines.push(b("╰" + "─".repeat(w - 2) + "╯"));
 	return lines;
 }
 

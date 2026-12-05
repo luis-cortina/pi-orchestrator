@@ -37,7 +37,7 @@ While the mode is on:
 
 - the orchestrator role prompt (adapted from AO's) is added to the system prompt;
 - the orchestrator's tools are restricted to `read`, `grep`, `find`, `ls` and the `orch_*` tools below;
-- a dashboard of worker boxes shows under the editor and the footer shows `orchestrator · N workers`;
+- a worker list shows under the editor and the footer shows `orchestrator · N workers` (see below);
 - worker reports and messages arrive in the main session as an "orchestrator inbox" message.
 
 The mode is per pi session and survives `/reload` and `pi -c`. Workers that were running when pi exited
@@ -48,6 +48,26 @@ changes workers (spawn, send, kill, restore, rename, cleanup), claims the reposi
 `another pi process (pid N) is the orchestrator` while another live pi holds it. Ownership is decided on
 `registry.json` as it is on disk, and a process that does not own the repository never writes it. The
 claim is kept while this process still runs workers, even after `/orchestrator off`, and released on exit.
+
+### Worker list
+
+```
+╭ workers · 3 ─────────────────────────────╮
+│ 1 ⠋ fix login redirect loop      done ●2 │
+│ 2 ▲ migrate tests to nod… needs input ●3 │
+│ 3 ● bump deps                            │
+╰──────────────────────────────────────────╯
+```
+
+Workers are listed top to bottom in a panel at the left edge, one line each: slot number (the
+`ctrl/alt+N` key), status glyph in its colour (spinner Working, `▲` Input needed, `●` Idle, `◌`
+Starting, `✕` Exited), name, last report kind and `●N` unread events. The panel is 44 columns wide,
+or the full width on narrower terminals; under 16 columns the border is dropped. It shows at most 8
+rows: with more workers the last row is `+N more: …` (open those with `/agent <n>`).
+
+It is not a true sidebar beside the chat: pi 1.7.0 gives extensions no supported way to reserve a
+column next to the transcript (widgets, header, footer and editor get the full width, and overlays
+draw over the chat text), so the list lives in the below-editor widget area.
 
 ### Orchestrator tools
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { Dashboard, EMPTY_TEXT, MAX_ROWS, renderDashboard } from "../../src/ui/dashboard.ts";
+import { Dashboard, EMPTY_TEXT, MAX_ROWS, PANEL_WIDTH, renderDashboard } from "../../src/ui/dashboard.ts";
 import { agentCompletions, resolveTarget } from "../../src/ui/keys.ts";
 import { SessionView } from "../../src/ui/session-view.ts";
 import { FakeOrchestrator } from "./fake-orchestrator.ts";
@@ -45,7 +45,7 @@ function view(o: FakeOrchestrator, id = "demo-1", rows = 30) {
 }
 
 describe("dashboard render", () => {
-	for (const width of [...WIDTHS, 7, 20, 23]) {
+	for (const width of [...WIDTHS, 1, 7, 12, 15, 16, 20, 23, 44, 45]) {
 		for (const n of COUNTS) {
 			it(`fits width ${width} with ${n} workers`, () => {
 				const lines = renderDashboard(theme, fake(n).list(), width, 3);
@@ -56,22 +56,53 @@ describe("dashboard render", () => {
 		}
 	}
 
-	it("wraps boxes into rows and shows slot, status, report and unread", () => {
+	it("lists one worker per line, top to bottom, with slot, status, report and unread", () => {
 		const o = fake(5);
 		const lines = renderDashboard(theme, o.list(), 80).map(strip);
-		assert.equal(lines.length, 8); // 3 boxes per row at 80 cols -> 2 rows of 4 lines
-		assert.match(lines[0]!, /╭ 1 /);
-		assert.match(lines[0]!, /╭ 2 ●37 /);
-		assert.match(lines[2]!, /Working\s+done/);
-		assert.match(lines[2]!, /Input needed/);
-		assert.equal(renderDashboard(theme, o.list(), 200).length, 4);
-		assert.equal(renderDashboard(theme, o.list(), 40).length, 12); // narrow: 2 boxes per row
+		assert.equal(lines.length, 5 + 2); // border + one row per worker + border
+		assert.match(lines[0]!, /^╭ workers · 5 ─+╮$/);
+		assert.match(lines[1]!, /^│ 1 ⠋ w0 +done │$/); // working spinner, frame 0
+		assert.match(lines[2]!, /^│ 2 ▲ refactor the auth.*… ●37 │$/);
+		assert.match(lines[3]!, /^│ 3 ● w2 +│$/);
+		assert.match(lines[4]!, /^│ 4 ✕ refactor.*… stuck ●99\+ │$/);
+		assert.match(lines[5]!, /^│ 5 ◌ w4 +│$/);
+		assert.match(lines[6]!, /^╰─+╯$/);
+		for (let i = 1; i <= 5; i++) assert.match(lines[i]!, new RegExp(`^│ ${i} `));
 	});
 
-	it("caps at MAX_ROWS rows of boxes and summarises the rest", () => {
-		const lines = renderDashboard(theme, fake(12).list(), 40).map(strip);
-		assert.equal(lines.length, MAX_ROWS * 4 + 1);
-		assert.match(lines.at(-1)!, /^\+7 more: 6 /);
+	it("stays a fixed-width panel at the left edge on wide terminals", () => {
+		for (const width of [80, 120, 200]) {
+			const lines = renderDashboard(theme, fake(5).list(), width);
+			for (const l of lines) assert.equal(visibleWidth(l), PANEL_WIDTH);
+		}
+		for (const l of renderDashboard(theme, fake(5).list(), 30)) assert.equal(visibleWidth(l), 30);
+	});
+
+	it("keeps the unread marker when the report does not fit", () => {
+		const o = new FakeOrchestrator();
+		const rec = o.add("migrate tests to node:test", "needs_input");
+		o.report(rec.id, "needs_input", "base?");
+		rec.unread = 3;
+		assert.match(strip(renderDashboard(theme, o.list(), 30)[1]!), /^│ 1 ▲ migrate t.*… ●3 │$/);
+		assert.match(strip(renderDashboard(theme, o.list(), 44)[1]!), /needs input ●3 │$/);
+	});
+
+	it("drops the border on very narrow terminals but keeps one line per worker", () => {
+		const lines = renderDashboard(theme, fake(3).list(), 12).map(strip);
+		assert.equal(lines.length, 3);
+		assert.match(lines[0]!, /^1 . w0/);
+		assert.match(lines[2]!, /^3 ● w2/);
+	});
+
+	it("caps at MAX_ROWS rows and summarises the rest", () => {
+		for (const width of WIDTHS) {
+			const lines = renderDashboard(theme, fake(12).list(), width).map(strip);
+			assert.equal(lines.length, MAX_ROWS + 2, `w=${width}`);
+			assert.match(lines.at(-2)!, /^│ \+5 more: 8 /);
+			assert.match(lines.at(-3)!, /^│ 7 /);
+		}
+		assert.equal(renderDashboard(theme, fake(MAX_ROWS).list(), 80).length, MAX_ROWS + 2);
+		assert.ok(!renderDashboard(theme, fake(MAX_ROWS).list(), 80).map(strip).join("\n").includes("more"));
 	});
 
 	it("excludes terminated workers and unsubscribes on dispose", () => {

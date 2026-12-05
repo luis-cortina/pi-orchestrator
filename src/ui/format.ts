@@ -36,6 +36,12 @@ export function statusText(theme: UiTheme, status: DisplayStatus, frame = 0): st
 	return theme.fg(s.color, `${glyph} ${s.label}`);
 }
 
+/** Just the coloured glyph (spinner while working), for one-line rows. */
+export function statusGlyph(theme: UiTheme, status: DisplayStatus, frame = 0): string {
+	const s = STATUS[status] ?? { label: status, glyph: "?", color: "muted" as Color };
+	return theme.fg(s.color, status === "working" ? SPINNER[frame % SPINNER.length] : s.glyph);
+}
+
 export function reportText(theme: UiTheme, rec: SessionRecord): string {
 	const r = rec.lastReport;
 	if (!r) return "";
