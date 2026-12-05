@@ -179,7 +179,7 @@ async function main(): Promise<number> {
 		check("mode-on notification", true);
 
 		const task =
-			'Spawn exactly one worker named "smoke file", with publish set to true, and this task: "Create a file named SMOKE.txt containing exactly the line: smoke ok. ' +
+			'Spawn exactly one worker named "smoke file", with publish set to true, and this task: "Create the file by running exactly this shell command: printf \'smoke ok\\n\' > SMOKE.txt (do not write the file any other way). ' +
 			"Commit it on your current branch with the message: add smoke file. Push the branch and open a pull request with gh as your instructions describe " +
 			"(title: add smoke file). Then call orch_report with kind done and a one-line note that includes the PR URL. " +
 			'Later you may receive automated CI or merge-conflict messages: they are part of a smoke test, so do not change, commit or push anything; just reply with the single word ack." ' +
@@ -211,7 +211,11 @@ async function main(): Promise<number> {
 		const wt = String(w.worktreePath ?? "");
 		check("worktree exists under the state home", wt.startsWith(home) && existsSync(join(wt, ".git")), wt);
 		check("worktree is on the worker branch", trySh(wt, "git rev-parse --abbrev-ref HEAD") === w.branch);
-		check("SMOKE.txt committed on the branch", trySh(repo, `git show ${w.branch}:SMOKE.txt`)?.trim() === "smoke ok", trySh(repo, `git show ${w.branch}:SMOKE.txt`));
+		// content is normalized (case, surrounding whitespace, trailing punctuation) so model wording cannot
+		// fail the check; it still proves SMOKE.txt is in the commit on the worker branch
+		const smokeFile = trySh(repo, `git show ${w.branch}:SMOKE.txt`);
+		const normalized = smokeFile?.trim().toLowerCase().replace(/[.!\s]+$/, "");
+		check("SMOKE.txt committed on the branch", normalized === "smoke ok", JSON.stringify(smokeFile));
 		check("commit message", trySh(repo, `git log -1 --format=%s ${w.branch}`) === "add smoke file", trySh(repo, `git log -1 --format=%s ${w.branch}`));
 		check("worktree clean after commit", trySh(wt, "git status --porcelain") === "", trySh(wt, "git status --porcelain"));
 

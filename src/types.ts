@@ -117,10 +117,26 @@ export interface TranscriptItem {
 }
 
 /**
+ * A message handed to a busy worker that it has not received yet (pi queued it as a follow-up).
+ * It leaves the queue when the worker receives it (it then appears in the transcript as a user item),
+ * or when the queue is cleared (abort) or the worker stops (kill / exit).
+ */
+export interface QueuedMessage {
+	/** The message as its sender wrote it (without the `[from <id>]` frame). */
+	text: string;
+	/** Who sent it: the human in a session view, the orchestrator, or another worker. */
+	from: "user" | "orchestrator" | "worker";
+	/** Sending session id when `from` is not "user". */
+	fromId?: string;
+	/** When it was queued (ms epoch). */
+	at: number;
+}
+
+/**
  * Change notification.
  * - "sessions": the session list or any record changed (status, report, unread, name...),
  *   and also when orchestrator mode is switched on or off.
- * - "transcript": the transcript of session `id` changed.
+ * - "transcript": the transcript of session `id` changed, or its queued messages did.
  */
 export interface OrchestratorChange {
 	type: "sessions" | "transcript";
@@ -137,11 +153,19 @@ export interface Orchestrator {
 	/** Live session in dashboard slot n (1-based). */
 	byIndex(n: number): SessionRecord | undefined;
 	transcript(id: string): readonly TranscriptItem[];
+	/** Messages queued for worker `id` and not yet delivered, oldest first (empty when none). */
+	queued(id: string): readonly QueuedMessage[];
+	/**
+	 * Synchronously take every queued message out of worker `id`'s queue (pi's clearQueue) and return them,
+	 * oldest first, so the caller can put them back in front of the human. The session view does this right
+	 * before abort, as pi's escape does; the caller owns the returned messages from then on.
+	 */
+	takeQueued(id: string): readonly QueuedMessage[];
 	/** Returns an unsubscribe function. */
 	onChange(listener: (e: OrchestratorChange) => void): () => void;
 	/** The human typing in a session view: delivered unframed; queued as a follow-up if busy. */
 	sendFromUser(id: string, text: string): Promise<void>;
-	/** Abort the worker's current turn (no-op when idle). */
+	/** Abort the worker's current turn (no-op when idle). Leaves the queue alone; see takeQueued. */
 	abort(id: string): Promise<void>;
 	/** Reset the unread counter. */
 	markViewed(id: string): void;

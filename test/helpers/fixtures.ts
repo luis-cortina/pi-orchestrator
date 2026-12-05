@@ -42,8 +42,10 @@ export class FakeHandle implements WorkerHandle {
 		return this.busy;
 	}
 	send(text: string) {
-		if (this.busy) this.followUps.push(text);
-		else {
+		if (this.busy) {
+			this.followUps.push(text);
+			this.emit({ type: "queue", steering: [], followUp: [...this.followUps] });
+		} else {
 			this.sent.push(text);
 			this.busy = true;
 			this.emit({ type: "run_start" });
@@ -56,6 +58,18 @@ export class FakeHandle implements WorkerHandle {
 		this.emit({ type: "assistant", text: reply, done: true });
 		this.busy = false;
 		this.emit({ type: "settled", aborted });
+	}
+	/** The worker pulls its oldest follow-up, as pi does after a turn: queue_update first, then the user message. */
+	deliverFollowUp() {
+		const text = this.followUps.shift();
+		if (text === undefined) throw new Error("no follow-up queued");
+		this.emit({ type: "queue", steering: [], followUp: [...this.followUps] });
+		this.emit({ type: "user", text });
+	}
+	clearQueue() {
+		const all = this.followUps.splice(0);
+		this.emit({ type: "queue", steering: [], followUp: [] });
+		return all;
 	}
 	async abort() {
 		this.aborted++;

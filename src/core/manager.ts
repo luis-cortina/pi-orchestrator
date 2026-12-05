@@ -3,7 +3,7 @@
  * Implements the Orchestrator facade the UI consumes. Knows nothing about pi's UI.
  */
 import { existsSync } from "node:fs";
-import type { Orchestrator, OrchestratorChange, ReportKind, SessionRecord, TranscriptItem } from "../types.ts";
+import type { Orchestrator, OrchestratorChange, QueuedMessage, ReportKind, SessionRecord, TranscriptItem } from "../types.ts";
 import type { SessionHost, StartOptions, WorkerEvent, WorkerHandle } from "./host.ts";
 import type { Inbox, InboxEntry } from "./inbox.ts";
 import type { PrObserverTarget } from "./pr-observer.ts";
@@ -14,6 +14,8 @@ import * as wt from "./worktree.ts";
 
 export const REPORT_NOTE_MAX = 1000;
 const IDLE_TEXT_MAX = 600;
+/** Bound on messages handed to a worker whose delivery has not been seen yet (attribution only). */
+const OUTBOX_MAX = 100;
 
 export interface SpawnOptions {
 	name: string;
@@ -43,6 +45,12 @@ export interface ManagerDeps {
 /** Who started a worker turn. "system" = the PR feedback loop (its idle notes do not wake the orchestrator). */
 type TurnSource = "orchestrator" | "peer" | "user" | "system";
 
+/** A message as handed to the host (`wire`, framed) and as shown to the human (`msg`). */
+interface Sent {
+	wire: string;
+	msg: QueuedMessage;
+}
+
 interface Live {
 	handle?: WorkerHandle;
 	transcript: Transcript;
@@ -50,6 +58,10 @@ interface Live {
 	reported: boolean;
 	/** Who started the current work, undefined when nothing was delivered since the last settle. */
 	source?: TurnSource;
+	/** Handed to the host and not yet seen arriving at the worker; used to attribute queue entries. */
+	outbox: Sent[];
+	/** Mirror of the worker session's pending queue (from pi's queue_update), in delivery order. */
+	queued: Sent[];
 }
 
 export class Manager implements Orchestrator, PrObserverTarget {
@@ -101,6 +113,10 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		return this.workers.get(id)?.transcript.items ?? [];
 	}
 
+	queued(id: string): readonly QueuedMessage[] {
+		return this.workers.get(id)?.queued.map((q) => q.msg) ?? [];
+	}
+
 	onChange(listener: (e: OrchestratorChange) => void): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
@@ -108,7 +124,21 @@ export class Manager implements Orchestrator, PrObserverTarget {
 
 	async sendFromUser(id: string, text: string): Promise<void> {
 		this.ensureOwner();
-		this.deliver(id, text, "user");
+		this.deliver(id, text, "user", { text, from: "user", at: Date.now() });
+	}
+
+	takeQueued(id: string): readonly QueuedMessage[] {
+		const live = this.workers.get(id);
+		const handle = live?.handle;
+		if (!live || !handle) return [];
+		const pending = [...live.queued];
+		const cleared = handle.clearQueue().map((wire) => takeSent(pending, wire)?.msg ?? userMsg(wire));
+		for (const m of cleared) {
+			const i = live.outbox.findIndex((s) => s.msg === m);
+			if (i !== -1) live.outbox.splice(i, 1);
+		}
+		this.setQueued(id, live, []);
+		return cleared;
 	}
 
 	async abort(id: string): Promise<void> {
@@ -184,7 +214,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			reg.update(id, { terminated: true, activity: "exited", index: 0 });
 			throw err;
 		}
-		this.deliver(id, opts.prompt, "orchestrator");
+		this.deliver(id, opts.prompt, "orchestrator", { text: opts.prompt, from: "orchestrator", fromId: this.orchestratorId, at: Date.now() });
 		return reg.get(id)!;
 	}
 
@@ -201,7 +231,13 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		}
 		if (to === from) throw new Error("cannot send a message to yourself");
 		this.ensureOwner();
-		this.deliver(to, `[from ${from}] ${message}`, from === this.orchestratorId ? "orchestrator" : "peer");
+		const fromOrch = from === this.orchestratorId;
+		this.deliver(to, `[from ${from}] ${message}`, fromOrch ? "orchestrator" : "peer", {
+			text: message,
+			from: fromOrch ? "orchestrator" : "worker",
+			fromId: from,
+			at: Date.now(),
+		});
 	}
 
 	report(id: string, kind: ReportKind, note: string): void {
@@ -261,7 +297,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			reg.update(id, { ...before, activity: before.terminated ? "exited" : before.activity, index: before.terminated ? 0 : before.index });
 			throw err;
 		}
-		if (!resume) this.deliver(id, r.prompt, "orchestrator");
+		if (!resume) this.deliver(id, r.prompt, "orchestrator", { text: r.prompt, from: "orchestrator", fromId: this.orchestratorId, at: Date.now() });
 		return reg.get(id)!;
 	}
 
@@ -334,7 +370,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	}
 
 	nudge(id: string, text: string): void {
-		this.deliver(id, `${SYSTEM_FRAME} ${text}`, "system");
+		this.deliver(id, `${SYSTEM_FRAME} ${text}`, "system", { text, from: "orchestrator", fromId: "orchestrator system", at: Date.now() });
 	}
 
 	notifyOrchestrator(entry: InboxEntry): void {
@@ -372,7 +408,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	private async startSession(id: string): Promise<void> {
 		const r = this.mustGet(id);
 		const reg = this.d.registry;
-		const live: Live = { transcript: new Transcript(), reported: false };
+		const live: Live = { transcript: new Transcript(), reported: false, outbox: [], queued: [] };
 		this.workers.set(id, live);
 		try {
 			const handle = await this.d.host.start(
@@ -410,6 +446,9 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		const handle = live?.handle;
 		if (!live || !handle) return;
 		live.handle = undefined;
+		// a disposed session delivers nothing more: its queue goes with it
+		live.outbox = [];
+		this.setQueued(id, live, []);
 		await Promise.race([handle.abort().catch(() => {}), new Promise((res) => setTimeout(res, 3000))]);
 		handle.dispose();
 		const r = this.get(id);
@@ -417,7 +456,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	}
 
 	/** Deliver text to a worker: start a turn if idle, queue as a follow-up if busy. */
-	private deliver(id: string, text: string, source: TurnSource): void {
+	private deliver(id: string, text: string, source: TurnSource, msg: QueuedMessage): void {
 		const r = this.mustGet(id);
 		const live = this.workers.get(id);
 		if (r.terminated) throw new Error(`${id} is terminated; restore it with orch_restore first`);
@@ -426,7 +465,16 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		// the orchestrator's (or a peer's) involvement wins over the human's for idle notifications
 		if (live.source !== "orchestrator") live.source = source;
 		this.d.registry.update(id, { activity: "active", lastActivityAt: Date.now() });
+		live.outbox.push({ wire: text, msg });
+		if (live.outbox.length > OUTBOX_MAX) live.outbox.splice(0, live.outbox.length - OUTBOX_MAX);
 		live.handle.send(text);
+	}
+
+	/** Replace the queue mirror and tell the UI when it changed. */
+	private setQueued(id: string, live: Live, next: Sent[]): void {
+		const same = next.length === live.queued.length && next.every((s, i) => s === live.queued[i]);
+		live.queued = next;
+		if (!same) this.emit({ type: "transcript", id });
 	}
 
 	private onWorkerEvent(id: string, e: WorkerEvent): void {
@@ -434,6 +482,16 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		const r = this.get(id);
 		if (!live || !r) return;
 		const reg = this.d.registry;
+		if (e.type === "queue") {
+			// pi's queue is the source of truth; the outbox only says who sent each text
+			const pool = [...live.queued, ...live.outbox.filter((s) => !live.queued.includes(s))];
+			this.setQueued(id, live, [...e.steering, ...e.followUp].map((wire) => takeSent(pool, wire) ?? { wire, msg: userMsg(wire) }));
+			return;
+		}
+		if (e.type === "user") {
+			const i = live.outbox.findIndex((s) => s.wire === e.text);
+			if (i !== -1) live.outbox.splice(i, 1);
+		}
 		if (live.transcript.apply(e)) {
 			this.emit({ type: "transcript", id });
 			const finished = e.type !== "assistant" || e.done;
@@ -455,8 +513,21 @@ export class Manager implements Orchestrator, PrObserverTarget {
 					this.d.inbox.add({ kind: "idle", from: id, name: r.name, text, trigger: source !== "user" && source !== "system" });
 				}
 				live.reported = false;
+				// anything handed over but neither queued nor delivered by now was never accepted (send failed)
+				live.outbox = live.outbox.filter((s) => live.queued.includes(s));
 				break;
 			}
 		}
 	}
+}
+
+/** Remove and return the first entry of `pool` carrying `wire`. */
+function takeSent(pool: Sent[], wire: string): Sent | undefined {
+	const i = pool.findIndex((s) => s.wire === wire);
+	return i === -1 ? undefined : pool.splice(i, 1)[0];
+}
+
+/** A queued text with no known sender (not sent through this manager). */
+function userMsg(text: string): QueuedMessage {
+	return { text, from: "user", at: Date.now() };
 }
