@@ -97,16 +97,18 @@ export interface Orchestrator {
 	transcript(id: string): readonly TranscriptItem[];
 	/** Messages queued for worker `id` and not yet delivered, oldest first (empty when none). */
 	queued(id: string): readonly QueuedMessage[];
+	/**
+	 * Synchronously take every queued message out of worker `id`'s queue (pi's clearQueue) and return them,
+	 * oldest first, so the caller can put them back in front of the human. The session view does this right
+	 * before abort, as pi's escape does; the caller owns the returned messages from then on.
+	 */
+	takeQueued(id: string): readonly QueuedMessage[];
 	/** Returns an unsubscribe function. */
 	onChange(listener: (e: OrchestratorChange) => void): () => void;
 	/** The human typing in a session view: delivered unframed; queued as a follow-up if busy. */
 	sendFromUser(id: string, text: string): Promise<void>;
-	/**
-	 * Abort the worker's current turn (no-op when idle). Like pi's escape, this first takes every queued
-	 * message out of the worker's queue and returns them, so the caller can put them back in front of the
-	 * human (the session view restores them to its input line) instead of them being sent later unseen.
-	 */
-	abort(id: string): Promise<readonly QueuedMessage[]>;
+	/** Abort the worker's current turn (no-op when idle). Leaves the queue alone; see takeQueued. */
+	abort(id: string): Promise<void>;
 	/** Reset the unread counter. */
 	markViewed(id: string): void;
 	/** Abort + dispose, remove a clean worktree, keep the branch, mark terminated. */

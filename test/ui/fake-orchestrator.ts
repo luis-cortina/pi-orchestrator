@@ -126,12 +126,17 @@ export class FakeOrchestrator implements Orchestrator {
 		if (rec.status === "working") this.enqueue(id, text);
 		else this.push(id, { role: "user", text });
 	}
-	async abort(id: string): Promise<readonly QueuedMessage[]> {
-		this.aborted.push(id);
+	takeQueued(id: string): readonly QueuedMessage[] {
 		const q = this.queues.get(id) ?? [];
 		this.queues.set(id, []);
 		if (q.length) this.emit({ type: "transcript", id });
 		return q;
+	}
+	/** Set to make abort() wait (a real abort waits for the running tool to stop). */
+	abortGate: Promise<void> | undefined;
+	async abort(id: string): Promise<void> {
+		this.aborted.push(id);
+		await this.abortGate;
 	}
 	markViewed(id: string): void {
 		const rec = this.get(id);

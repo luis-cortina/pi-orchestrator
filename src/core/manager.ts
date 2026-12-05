@@ -114,11 +114,10 @@ export class Manager implements Orchestrator {
 		this.deliver(id, text, "user", { text, from: "user", at: Date.now() });
 	}
 
-	async abort(id: string): Promise<readonly QueuedMessage[]> {
+	takeQueued(id: string): readonly QueuedMessage[] {
 		const live = this.workers.get(id);
 		const handle = live?.handle;
 		if (!live || !handle) return [];
-		// Like pi's escape: take the queue out first so nothing queued runs after the abort unseen.
 		const pending = [...live.queued];
 		const cleared = handle.clearQueue().map((wire) => takeSent(pending, wire)?.msg ?? userMsg(wire));
 		for (const m of cleared) {
@@ -126,8 +125,11 @@ export class Manager implements Orchestrator {
 			if (i !== -1) live.outbox.splice(i, 1);
 		}
 		this.setQueued(id, live, []);
-		await handle.abort();
 		return cleared;
+	}
+
+	async abort(id: string): Promise<void> {
+		await this.workers.get(id)?.handle?.abort();
 	}
 
 	markViewed(id: string): void {

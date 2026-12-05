@@ -77,6 +77,18 @@ export function renderItem(theme: UiTheme, item: TranscriptItem, width: number):
 	}
 }
 
+/**
+ * Unsent input per worker, kept across view switches and close/reopen (a new SessionView is built each time
+ * the view opens), so text typed for a worker, or queued messages ctrl+c moved back, are never sent to
+ * another worker or lost when the view closes. Keyed by orchestrator so separate instances never mix.
+ */
+const drafts = new WeakMap<Orchestrator, Map<string, string>>();
+function draftsOf(orch: Orchestrator): Map<string, string> {
+	let m = drafts.get(orch);
+	if (!m) drafts.set(orch, (m = new Map()));
+	return m;
+}
+
 export class SessionView implements Focusable {
 	private readonly input = new Input({ prompt: "> " });
 	/** Lines scrolled up from the bottom; 0 = follow live output. */
@@ -102,6 +114,17 @@ export class SessionView implements Focusable {
 		this.input.onSubmit = (value) => this.submit(value);
 		this.unsubscribe = orch.onChange((e) => this.onChange(e));
 		this.orch.markViewed(id);
+		this.loadDraft();
+	}
+
+	private saveDraft(): void {
+		const value = this.input.getValue();
+		if (value.trim()) draftsOf(this.orch).set(this.id, value);
+		else draftsOf(this.orch).delete(this.id);
+	}
+
+	private loadDraft(): void {
+		this.input.setValue(draftsOf(this.orch).get(this.id) ?? "");
 	}
 
 	get focused(): boolean {
@@ -131,7 +154,9 @@ export class SessionView implements Focusable {
 			this.flash(`no worker in slot ${n}`, "warning");
 			return;
 		}
+		this.saveDraft();
 		this.id = rec.id;
+		this.loadDraft();
 		this.scroll = 0;
 		this.lastTotal = undefined;
 		this.cache = undefined;
@@ -156,19 +181,29 @@ export class SessionView implements Focusable {
 		});
 	}
 
-	/** ctrl+c: abort the turn; queued messages come back into the input line (pi's escape does the same). */
+	/**
+	 * ctrl+c: like pi's escape, take the queued messages back into the input line, then abort the turn.
+	 * The queue is taken synchronously, before the abort is awaited, so the messages are in the input
+	 * whatever the view does next (switch, close) and nothing queued runs after the abort unseen.
+	 */
 	private abortTurn(): void {
 		const id = this.id;
+		const restored = this.orch.takeQueued(id);
+		const note = restored.length
+			? ` · ${restored.length} queued message${restored.length === 1 ? "" : "s"} moved back to the input`
+			: "";
+		if (restored.length) {
+			const text = restored
+				.map((m) => (m.from === "user" ? m.text : `[from ${m.fromId ?? m.from}] ${m.text}`))
+				.join(" ")
+				.replace(/\s*\n\s*/g, " ");
+			const current = this.input.getValue().trim();
+			this.input.setValue(current ? `${text} ${current}` : text);
+			this.flash(`aborting${note}`);
+		}
 		this.orch.abort(id).then(
-			(restored) => {
-				if (!restored.length || this.id !== id) return this.flash("abort requested");
-				const text = restored
-					.map((m) => (m.from === "user" ? m.text : `[from ${m.fromId ?? m.from}] ${m.text}`))
-					.join(" ")
-					.replace(/\s*\n\s*/g, " ");
-				const current = this.input.getValue().trim();
-				this.input.setValue(current ? `${text} ${current}` : text);
-				this.flash(`abort requested · ${restored.length} queued message${restored.length === 1 ? "" : "s"} moved back to the input`);
+			() => {
+				if (this.id === id) this.flash(`abort requested${note}`);
 			},
 			(err: unknown) => this.flash(`abort failed: ${err instanceof Error ? err.message : String(err)}`, "error"),
 		);
@@ -310,6 +345,7 @@ export class SessionView implements Focusable {
 	}
 
 	dispose(): void {
+		this.saveDraft();
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
 	}

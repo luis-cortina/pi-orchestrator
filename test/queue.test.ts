@@ -80,19 +80,22 @@ test("queue: a message to an idle worker starts a turn and is never shown as que
 	}
 });
 
-test("queue: abort takes the queue out (returned to the caller) before aborting; nothing is sent later", async () => {
+test("queue: takeQueued empties pi's queue synchronously and returns it with senders; abort leaves the queue alone", async () => {
 	const h = await harness();
 	try {
 		const a = await h.m.spawn({ name: "a", prompt: "task" });
 		const w = h.host.h(a.id);
 		await h.m.sendFromUser(a.id, "mine");
 		await h.m.send(h.m.orchestratorId, a.id, "theirs");
-		const restored = await h.m.abort(a.id);
+		const restored = h.m.takeQueued(a.id);
 		assert.deepEqual(restored.map((m) => [m.text, m.from]), [["mine", "user"], ["theirs", "orchestrator"]]);
 		assert.deepEqual(h.m.queued(a.id), []);
 		assert.deepEqual(w.followUps, [], "pi's queue is cleared too");
+		assert.deepEqual(h.m.takeQueued(a.id), [], "an empty queue returns nothing");
+		await h.m.sendFromUser(a.id, "later");
+		await h.m.abort(a.id);
 		assert.equal(w.aborted, 1);
-		assert.deepEqual(await h.m.abort(a.id), [], "abort with an empty queue returns nothing");
+		assert.deepEqual(w.followUps, ["later"], "abort alone never drops the queue");
 	} finally {
 		h.cleanup();
 	}

@@ -79,7 +79,7 @@ after orchestrator-sent work without reporting produces a synthetic `[idle]` ent
 | `ctrl+1..9`, fallback `alt+1..9` | open the worker in that dashboard slot |
 | in the session view: `enter` | send to the worker (queued as a follow-up if busy) |
 | `esc` / `ctrl+q` | back to the orchestrator |
-| `ctrl+c` | abort the worker's current turn; queued messages move back into the input, as with pi's escape |
+| `ctrl+c` | abort the worker's current turn; queued messages move back into the input first, as with pi's escape (unsent input is kept per worker across switches and close/reopen) |
 | `ctrl+x` | kill the worker (asks to confirm) |
 | mouse wheel / trackpad, `↑ ↓`, `shift+↑ ↓`, `pgup pgdn` | scroll; a scrolled-up view stays put while output arrives |
 | `home` (empty input) / `ctrl+home` | top of the transcript |

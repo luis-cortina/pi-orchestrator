@@ -56,7 +56,10 @@ export class OrchestratorFacade implements Orchestrator {
 	sendFromUser(id: string, text: string): Promise<void> {
 		return this.must().sendFromUser(id, text);
 	}
-	abort(id: string): Promise<readonly QueuedMessage[]> {
+	takeQueued(id: string): readonly QueuedMessage[] {
+		return this.manager?.takeQueued(id) ?? [];
+	}
+	abort(id: string): Promise<void> {
 		return this.must().abort(id);
 	}
 	markViewed(id: string): void {

@@ -279,11 +279,62 @@ describe("session view queued messages", () => {
 		const { v } = view(o);
 		type(v, "draft");
 		v.handleInput("\x03");
+		const now = v.render(80).map(strip); // synchronously, before the abort resolves
+		assert.ok(!now.some((l) => l.startsWith("queued")));
+		assert.match(now.at(-2)!, /^> mine second \[from orch-0\] theirs draft/);
+		assert.match(now.at(-1)!, /aborting · 2 queued messages moved back to the input/);
 		await new Promise((r) => setImmediate(r));
-		const plain = v.render(80).map(strip);
-		assert.ok(!plain.some((l) => l.startsWith("queued")));
-		assert.match(plain.at(-2)!, /^> mine second \[from orch-0\] theirs draft/);
-		assert.match(plain.at(-1)!, /2 queued messages moved back to the input/);
+		assert.match(v.render(80).map(strip).at(-1)!, /abort requested · 2 queued messages moved back/);
+		assert.deepEqual(o.aborted, ["demo-1"]);
+	});
+
+	it("ctrl+c then a switch before the abort resolves: the messages stay with their worker", async () => {
+		const o = fake(3);
+		let release!: () => void;
+		o.abortGate = new Promise((r) => (release = r));
+		o.enqueue("demo-1", "keep me", "orchestrator", "orch-0");
+		const { v } = view(o);
+		v.handleInput("\x03");
+		v.handleInput("\x1b2"); // alt+2 while the abort is still running
+		assert.equal(v.sessionId, "demo-2");
+		assert.equal(strip(v.render(80).at(-2)!).trim(), ">", "not carried over to demo-2's input");
+		release();
+		await new Promise((r) => setImmediate(r));
+		assert.deepEqual(o.queued("demo-1"), []);
+		v.handleInput("\x1b1");
+		assert.match(strip(v.render(80).at(-2)!), /^> \[from orch-0\] keep me/, "back on demo-1, the text is in its input");
+	});
+
+	it("ctrl+c then esc: the restored messages are waiting in the input when the view reopens", async () => {
+		const o = fake(1);
+		let release!: () => void;
+		o.abortGate = new Promise((r) => (release = r));
+		o.enqueue("demo-1", "do not lose me");
+		const a = view(o);
+		a.v.handleInput("\x03");
+		a.v.handleInput("\x1b");
+		a.v.dispose(); // what openView's close does
+		release();
+		await new Promise((r) => setImmediate(r));
+		const b = view(o);
+		assert.match(strip(b.v.render(80).at(-2)!), /^> do not lose me/);
+		b.v.handleInput("\r");
+		await Promise.resolve();
+		assert.deepEqual(o.sent.at(-1), { id: "demo-1", text: "do not lose me" });
+		b.v.dispose();
+		assert.equal(strip(view(o).v.render(80).at(-2)!).trim(), ">", "a sent draft is not restored again");
+	});
+
+	it("unsent input is kept per worker across switches", () => {
+		const o = fake(2);
+		const { v } = view(o);
+		type(v, "for one");
+		v.handleInput("\x1b2");
+		type(v, "for two");
+		v.handleInput("\x1b1");
+		assert.match(strip(v.render(80).at(-2)!), /^> for one/);
+		v.handleInput("\x1b2");
+		assert.match(strip(v.render(80).at(-2)!), /^> for two/);
 	});
 });
 
