@@ -136,10 +136,12 @@ export interface Harness {
 	cleanup: () => void;
 }
 
-export async function harness(opts?: { repo?: { repo: string; home: string; cleanup: () => void }; restoreConcurrency?: number }): Promise<Harness> {
-	const t = opts?.repo ?? tempRepo();
+export async function harness(
+	opts: { publishDefault?: () => Promise<boolean>; at?: { repo: string; home: string; cleanup: () => void }; host?: FakeHost; restoreConcurrency?: number } = {},
+): Promise<Harness> {
+	const t = opts.at ?? tempRepo();
 	const registry = new Registry(t.repo, t.home);
-	const host = new FakeHost();
+	const host = opts.host ?? new FakeHost();
 	const delivered: Harness["delivered"] = [];
 	const orch = { idle: true };
 	const inbox = new Inbox({ isIdle: () => orch.idle, deliver: (text, entries, trigger) => delivered.push({ text, entries, trigger }) });
@@ -150,7 +152,8 @@ export async function harness(opts?: { repo?: { repo: string; home: string; clea
 		inbox,
 		workerTools: (id) => workerTools(m, id),
 		defaultModel: () => "test/model",
-		restoreConcurrency: opts?.restoreConcurrency,
+		publishDefault: opts.publishDefault,
+		restoreConcurrency: opts.restoreConcurrency,
 		restoreStaggerMs: 0,
 	});
 	return { m, host, registry, delivered, orch, repo: t.repo, home: t.home, cleanup: t.cleanup };

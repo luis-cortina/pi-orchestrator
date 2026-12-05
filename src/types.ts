@@ -41,6 +41,56 @@ export interface InterruptedState {
 	waitingInput?: boolean;
 }
 
+/** CI roll-up of a PR's current head: "none" = no checks reported. */
+export type CiState = "none" | "pending" | "passing" | "failing";
+export type Mergeability = "mergeable" | "conflicting" | "unknown";
+export type ReviewDecision = "approved" | "changes_requested" | "review_required" | "none";
+
+/** A worker's pull request as last observed with gh. */
+export interface PullRequestInfo {
+	number: number;
+	url: string;
+	title?: string;
+	state: "open" | "merged" | "closed";
+	draft: boolean;
+	headSha: string;
+	baseBranch?: string;
+	ci: CiState;
+	mergeable: Mergeability;
+	/** The base branch has commits the PR head does not. */
+	behindBase: boolean;
+	reviewDecision: ReviewDecision;
+	/** When this was last observed (ms). */
+	observedAt: number;
+}
+
+/**
+ * Dedup state of the PR feedback loop (CI / conflict / behind-base nudges and orchestrator notices),
+ * persisted with the session so it survives a pi restart. Reset when the worker's PR url changes.
+ */
+export interface PrFeedbackState {
+	url: string;
+	/** Last PR state the orchestrator was told about. */
+	notifiedState?: PullRequestInfo["state"];
+	/** Head sha the orchestrator was last told CI passed on. */
+	greenSha?: string;
+	/** Cheap signature of the failing checks (name + head + status + url) last handled. */
+	ciProbe?: string;
+	/** Full signature (with log tails) of the last CI nudge sent. */
+	ciSig?: string;
+	/** CI nudges sent for this PR (repair budget). */
+	ciNudges?: number;
+	/** The "CI keeps failing" stuck report was delivered. */
+	ciStuckReported?: boolean;
+	/** A merge-conflict nudge was sent and not re-armed yet. */
+	conflictSent?: boolean;
+	/** Base-branch head sha the last behind-base nudge was sent for. */
+	behindBaseSha?: string;
+	/** Cache for the behind-base comparison: "<baseSha>..<headSha>" → commits behind. */
+	behindKey?: string;
+	behindBy?: number;
+}
+
 export interface SessionRecord {
 	/** "<prefix>-<n>", per-project counter; prefix = first 12 chars of the repo name. */
 	id: string;
@@ -69,6 +119,14 @@ export interface SessionRecord {
 	interrupted?: InterruptedState;
 	/** Why the last automatic restore of this worker failed (cleared by a successful restore). */
 	restoreError?: string;
+	/** Base branch the worker's PR targets (e.g. "main"). */
+	base?: string;
+	/** The worker pushes its branch and opens a PR when done. Undefined = false (older records). */
+	publish?: boolean;
+	/** The worker's pull request, once one is seen for its branch. */
+	pr?: PullRequestInfo;
+	/** PR feedback-loop dedup state (core-internal; the UI can ignore it). */
+	prFeedback?: PrFeedbackState;
 }
 
 /** One rendered line-group in the session view. */

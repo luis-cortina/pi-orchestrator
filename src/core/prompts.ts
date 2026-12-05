@@ -44,6 +44,24 @@ export interface WorkerPromptInput {
 	branch: string;
 	worktreePath: string;
 	repoRoot: string;
+	/** Push the branch and open a PR when done (otherwise local commits only). */
+	publish?: boolean;
+	/** Base branch for the PR (e.g. "main"). */
+	base?: string;
+}
+
+/** Git and PR rules: local-only, or push + PR (AO prompt.go: "When complete, push the branch ... create or update a PR"). */
+function gitRules(p: WorkerPromptInput): string {
+	if (!p.publish)
+		return `- Commit your work to ${p.branch} with focused, conventional commit messages.
+- Do not push, open PRs, or touch other branches unless the task explicitly says so.`;
+	const base = p.base ?? "the repository's default branch";
+	const baseArg = p.base ? ` --base ${p.base}` : "";
+	return `- Commit your work to ${p.branch} with focused, conventional commit messages.
+- When the task is complete and verified, push the branch (\`git push -u origin ${p.branch}\`) and open a pull request against ${base} with gh (\`gh pr create${baseArg} --head ${p.branch}\` with a concise title and a body summarising the change, tests run, and known risks), or, if a PR for ${p.branch} already exists, update it by pushing again. Include the PR URL in your "done" report.
+- Never push to ${base} or any branch other than ${p.branch}. Never merge the pull request.
+- Never force-push. The only exception: after you rebased your own branch ${p.branch} to resolve conflicts, push it with \`--force-with-lease\`. To update from ${base}, prefer merging origin/${base} into your branch so a plain push works.
+- Automated PR feedback (failing CI, merge conflicts, a base branch that moved ahead) arrives framed "[from orchestrator system] ...". Fix what it describes on ${p.branch}, push again, and report.`;
 }
 
 export function workerPrompt(p: WorkerPromptInput): string {
@@ -60,8 +78,7 @@ Your job is to complete the assigned task in this worktree. Inspect the relevant
 
 - Focus on the assigned task only. Work only inside ${p.worktreePath}.
 - Do not take unrelated work or perform broad refactors.
-- Commit your work to ${p.branch} with focused, conventional commit messages.
-- Do not push, open PRs, or touch other branches unless the task explicitly says so.
+${gitRules(p)}
 - If you cannot proceed without a decision, ask for that decision instead of guessing.
 - For complex tasks, write a short implementation plan before editing.
 
@@ -72,7 +89,7 @@ Use orch_report to keep the orchestrator informed:
 - After a meaningful milestone: orch_report with kind "checkpoint".
 - When a decision or missing input blocks progress: kind "needs_input".
 - When work cannot proceed for another reason: kind "stuck".
-- When the assigned work is complete: kind "done", with a note summarising what changed, what was verified, and the commit(s).
+- When the assigned work is complete: kind "done", with a note summarising what changed, what was verified, and the commit(s)${p.publish ? " and the PR URL" : ""}.
 - Do not narrate routine commands. "done" does not end your session; you may receive follow-up work.
 
 ## Orchestrator Coordination
@@ -95,5 +112,5 @@ export function interruptionCause(reason: string): string {
 
 /** First message a worker gets after it was restored mid-turn. */
 export function continuationMessage(reason: string): string {
-	return `[from orchestrator-system] Your session was interrupted by a ${interruptionCause(reason)} of the host. Continue the task from where you stopped; check \`git status\` first.`;
+	return `[from orchestrator system] Your session was interrupted by a ${interruptionCause(reason)} of the host. Continue the task from where you stopped; check \`git status\` first.`;
 }

@@ -9,8 +9,8 @@
  */
 import type { ReportKind } from "../types.ts";
 
-/** "notice": a note from the orchestrator machinery itself (e.g. workers restored after a reload). */
-export type InboxKind = ReportKind | "message" | "idle" | "notice";
+/** "notice": a note from the orchestrator machinery (e.g. workers restored after a reload); "pr": PR feedback-loop notices (PR seen, CI green, merged / closed). */
+export type InboxKind = ReportKind | "message" | "idle" | "notice" | "pr";
 
 export interface InboxEntry {
 	kind: InboxKind;

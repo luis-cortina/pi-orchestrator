@@ -22,7 +22,7 @@ function touchSession(h: Harness, id: string): string {
 
 /** The same repo and state home seen by a fresh extension instance (after /reload or a restart). */
 async function reopen(h: Harness, opts?: { restoreConcurrency?: number }): Promise<Harness> {
-	const next = await harness({ repo: { repo: h.repo, home: h.home, cleanup: () => {} }, ...opts });
+	const next = await harness({ at: { repo: h.repo, home: h.home, cleanup: () => {} }, ...opts });
 	next.m.claim();
 	return next;
 }
@@ -124,7 +124,7 @@ test("reload: mid-turn worker resumes natively, gets one continuation message, t
 		const wa = h1.host.h(a.id);
 		assert.equal(wa.opts.sessionFile, fa, "native resume of its own session file");
 		assert.deepEqual(wa.sent, [continuationMessage("reload")]);
-		assert.match(wa.sent[0], /^\[from orchestrator-system\] Your session was interrupted by a reload of the host\. .*git status/);
+		assert.match(wa.sent[0], /^\[from orchestrator system\] Your session was interrupted by a reload of the host\. .*git status/);
 		assert.deepEqual(wa.followUps, [`[from ${h1.m.orchestratorId}] q1`, "q2"], "queued messages re-queued in order after it");
 		assert.deepEqual(
 			h1.m.queued(a.id).map((q) => [q.text, q.from]),
@@ -266,7 +266,7 @@ test("second pi process: never restores workers it does not own", async () => {
 		const other = new Registry(h.repo, h.home, { pid: 1 });
 		assert.equal(other.claim(), undefined);
 
-		const h1 = await harness({ repo: { repo: h.repo, home: h.home, cleanup: () => {} } });
+		const h1 = await harness({ at: { repo: h.repo, home: h.home, cleanup: () => {} } });
 		assert.throws(() => h1.m.claim(), /another pi process \(pid 1\)/);
 		assert.equal(await h1.m.autoRestore(), undefined);
 		assert.equal(h1.host.starts.length, 0);

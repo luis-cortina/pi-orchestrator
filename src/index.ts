@@ -6,12 +6,14 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Text } from "@earendil-works/pi-tui";
 import { OrchestratorFacade } from "./core/facade.ts";
 import { SdkSessionHost } from "./core/host.ts";
+import { CliGhClient, type GhClient } from "./core/gh.ts";
 import { Inbox, type InboxEntry } from "./core/inbox.ts";
 import { Manager } from "./core/manager.ts";
+import { POLL_MS, PrObserver } from "./core/pr-observer.ts";
 import { orchestratorPrompt } from "./core/prompts.ts";
 import { Registry } from "./core/registry.ts";
 import { formatTable, ORCHESTRATOR_TOOL_NAMES, orchestratorTools, workerTools } from "./core/tools.ts";
-import { repoRoot } from "./core/worktree.ts";
+import { hasGitHubOrigin, repoRoot } from "./core/worktree.ts";
 import { mountUi } from "./ui/index.ts";
 
 const MODE_ENTRY = "orchestrator-mode";
@@ -39,8 +41,16 @@ export function splitArgs(input: string): string[] {
 	return out;
 }
 
-export default function orchestratorExtension(pi: ExtensionAPI): void {
+export interface ExtensionOptions {
+	/** gh seam (tests); default: the gh CLI. */
+	gh?: GhClient;
+}
+
+export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): void {
 	const facade = new OrchestratorFacade();
+	const gh = opts.gh ?? new CliGhClient();
+	/** PR feedback loop; created in session_start, runs only while the mode is on (never in the factory). */
+	let prObserver: PrObserver | undefined;
 	let ctxRef: ExtensionContext | undefined;
 	let mode: ModeState = { active: false };
 	let orchestratorIdle = true;
@@ -88,6 +98,7 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 		pi.setActiveTools([...READ_ONLY_TOOLS.filter((t) => available.has(t)), ...ORCHESTRATOR_TOOL_NAMES]);
 		mode.active = true;
 		m.setActive(true);
+		prObserver?.start();
 		startAutoRestore(m);
 		return `orchestrator mode on (${m.orchestratorId}); ${m.list().length} worker(s)`;
 	};
@@ -96,6 +107,7 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 		const m = facade.current;
 		if (mode.savedTools) pi.setActiveTools(mode.savedTools);
 		mode = { active: false };
+		prObserver?.stop();
 		m?.setActive(false);
 		// keep the claim while workers still run here, so no other pi process can take them over
 		if (m && !m.hasRunningWorkers()) m.registry.release();
@@ -105,6 +117,8 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", async (_event, ctx) => {
 		ctxRef = ctx;
 		orchestratorIdle = true;
+		prObserver?.stop();
+		prObserver = undefined;
 		let m: Manager | undefined;
 		try {
 			let root: string;
@@ -120,14 +134,28 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 					pi.sendMessage({ customType: INBOX_MESSAGE, content: text, display: true, details: { entries } }, { triggerTurn: trigger, deliverAs: "followUp" }),
 			});
 			const host = new SdkSessionHost(() => ctxRef);
+			let publishDefault: Promise<boolean> | undefined;
 			const mgr: Manager = new Manager({
 				registry,
 				host,
 				inbox,
 				workerTools: (id) => workerTools(mgr, id),
 				defaultModel: () => (ctxRef?.model ? `${ctxRef.model.provider}/${ctxRef.model.id}` : undefined),
+				// publish by default when origin is GitHub and gh is authenticated (decided once per session)
+				publishDefault: () =>
+					(publishDefault ??= (async () => (await hasGitHubOrigin(root)) && (await gh.check(root).then(() => true, () => false)))()),
 			});
 			m = mgr;
+			prObserver = new PrObserver({
+				target: mgr,
+				gh,
+				intervalMs: Number(process.env.PI_ORCHESTRATOR_PR_POLL_MS) || POLL_MS,
+				behindBaseCompare: process.env.PI_ORCHESTRATOR_BEHIND_BASE === "compare",
+				notice: (text, level) => {
+					if (ctxRef?.hasUI) ctxRef.ui.notify(text, level);
+					else console.error(text);
+				},
+			});
 		} catch (err) {
 			m = undefined; // not a git repository, or an unreadable registry: the mode is unavailable
 			unavailable = (err as Error).message;
@@ -153,6 +181,8 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async (event) => {
+		prObserver?.stop();
+		prObserver = undefined;
 		const m = facade.current;
 		if (m) {
 			// marks running workers interrupted (on disk) before disposing them; restored on the next start
@@ -215,7 +245,9 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 						break;
 					case "status":
 					case "list":
-						say(`orchestrator ${m.active ? "on" : "off"} · ${m.orchestratorId}\n${formatTable(m.list({ includeTerminated: rest[0] === "all" }))}`);
+						say(
+							`orchestrator ${m.active ? "on" : "off"} · ${m.orchestratorId} · ${prObserver?.status() ?? "PR tracking stopped"}\n${formatTable(m.list({ includeTerminated: rest[0] === "all" }))}`,
+						);
 						break;
 					case "spawn": {
 						const [name, prompt] = firstArg(firstArg(args)[1]);
