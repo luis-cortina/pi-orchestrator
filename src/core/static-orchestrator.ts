@@ -34,6 +34,7 @@ export function createStaticOrchestrator(
 		get: (id) => records.get(id),
 		byIndex: (n) => live().find((r) => r.index === n),
 		transcript: (id) => items.get(id) ?? [],
+		queued: () => [],
 		onChange(listener) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
@@ -44,6 +45,7 @@ export function createStaticOrchestrator(
 		},
 		async abort(id) {
 			calls.push({ method: "abort", id });
+			return [];
 		},
 		markViewed(id) {
 			calls.push({ method: "markViewed", id });

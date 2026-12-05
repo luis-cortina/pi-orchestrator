@@ -3,6 +3,7 @@ import type {
 	DisplayStatus,
 	Orchestrator,
 	OrchestratorChange,
+	QueuedMessage,
 	ReportKind,
 	SessionRecord,
 	TranscriptItem,
@@ -12,6 +13,8 @@ export class FakeOrchestrator implements Orchestrator {
 	active = true;
 	readonly sessions: SessionRecord[] = [];
 	readonly transcripts = new Map<string, TranscriptItem[]>();
+	/** Per-worker queue; a busy ("working") worker queues what the user sends instead of receiving it. */
+	readonly queues = new Map<string, QueuedMessage[]>();
 	readonly sent: Array<{ id: string; text: string }> = [];
 	readonly aborted: string[] = [];
 	readonly killed: string[] = [];
@@ -66,6 +69,22 @@ export class FakeOrchestrator implements Orchestrator {
 		return full;
 	}
 
+	/** Put a message in a worker's queue (as if sent while it was busy). */
+	enqueue(id: string, text: string, from: QueuedMessage["from"] = "user", fromId?: string): void {
+		const q = this.queues.get(id) ?? [];
+		q.push({ text, from, fromId, at: Date.now() });
+		this.queues.set(id, q);
+		this.emit({ type: "transcript", id });
+	}
+
+	/** The worker receives its oldest queued message: it leaves the queue and enters the transcript. */
+	deliverNext(id: string): QueuedMessage | undefined {
+		const m = this.queues.get(id)?.shift();
+		if (!m) return undefined;
+		this.push(id, { role: "user", text: m.from === "user" ? m.text : `[from ${m.fromId}] ${m.text}` });
+		return m;
+	}
+
 	/** Append text to the last (streaming) item. */
 	stream(id: string, more: string, done = false): void {
 		const items = this.transcripts.get(id) ?? [];
@@ -93,6 +112,9 @@ export class FakeOrchestrator implements Orchestrator {
 	transcript(id: string): readonly TranscriptItem[] {
 		return this.transcripts.get(id) ?? [];
 	}
+	queued(id: string): readonly QueuedMessage[] {
+		return this.queues.get(id) ?? [];
+	}
 	onChange(listener: (e: OrchestratorChange) => void): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
@@ -101,10 +123,15 @@ export class FakeOrchestrator implements Orchestrator {
 		const rec = this.get(id);
 		if (!rec || rec.terminated) throw new Error(`${id} is terminated; restore it first`);
 		this.sent.push({ id, text });
-		this.push(id, { role: "user", text });
+		if (rec.status === "working") this.enqueue(id, text);
+		else this.push(id, { role: "user", text });
 	}
-	async abort(id: string): Promise<void> {
+	async abort(id: string): Promise<readonly QueuedMessage[]> {
 		this.aborted.push(id);
+		const q = this.queues.get(id) ?? [];
+		this.queues.set(id, []);
+		if (q.length) this.emit({ type: "transcript", id });
+		return q;
 	}
 	markViewed(id: string): void {
 		const rec = this.get(id);

@@ -14,7 +14,9 @@ export type WorkerEvent =
 	| { type: "tool_start"; id: string; name: string; args: unknown }
 	| { type: "tool_end"; id: string; name: string; text: string; isError: boolean }
 	/** A prompt could not be delivered or the session failed. */
-	| { type: "error"; message: string };
+	| { type: "error"; message: string }
+	/** The session's pending-message queue changed (pi's `queue_update`); texts in delivery order. */
+	| { type: "queue"; steering: readonly string[]; followUp: readonly string[] };
 
 export interface StartOptions {
 	id: string;
@@ -37,6 +39,8 @@ export interface WorkerHandle {
 	/** Start a turn when idle, queue as a follow-up when busy. Never throws; failures arrive as "error" events. */
 	send(text: string): void;
 	abort(): Promise<void>;
+	/** Remove every queued (not yet delivered) message and return the texts, steering first (pi's clearQueue). */
+	clearQueue(): string[];
 	dispose(): void;
 	lastAssistantText(): string | undefined;
 }
@@ -152,6 +156,9 @@ export class SdkSessionHost implements SessionHost {
 				case "tool_execution_end":
 					onEvent({ type: "tool_end", id: e.toolCallId, name: e.toolName, text: textOf(e.result?.content), isError: e.isError });
 					break;
+				case "queue_update":
+					onEvent({ type: "queue", steering: [...e.steering], followUp: [...e.followUp] });
+					break;
 			}
 		});
 
@@ -169,6 +176,10 @@ export class SdkSessionHost implements SessionHost {
 					});
 			},
 			abort: () => session.abort(),
+			clearQueue() {
+				const { steering, followUp } = session.clearQueue();
+				return [...steering, ...followUp];
+			},
 			dispose: () => session.dispose(),
 			lastAssistantText: () => session.getLastAssistantText(),
 		};

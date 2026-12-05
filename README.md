@@ -56,7 +56,7 @@ claim is kept while this process still runs workers, even after `/orchestrator o
 | `orch_spawn {name, prompt, model?, branch?, base?}` | new worktree + branch `orch/<id>` (from origin HEAD, else the main checkout's branch), start the worker, deliver the prompt. Default model = the orchestrator's. |
 | `orch_list {includeTerminated?}` | id, name, status, branch, last report, age |
 | `orch_get {id}` | record, recent transcript, `git status` of the worktree |
-| `orch_send {id, message}` | `[from <id>] message`; starts a turn if idle, queued as a follow-up if busy; refused for exited/terminated workers |
+| `orch_send {id, message}` | `[from <id>] message`; starts a turn if idle, queued as a follow-up if busy (shown in the worker's session view until delivered); refused for exited/terminated workers |
 | `orch_kill {id}` | abort + dispose, remove the worktree if clean (a dirty one is kept), never delete the branch |
 | `orch_restore {id}` | re-attach the worktree, resume the saved session file (or restart the saved task) |
 | `orch_rename {id, name}` | change the display name |
@@ -79,9 +79,16 @@ after orchestrator-sent work without reporting produces a synthetic `[idle]` ent
 | `ctrl+1..9`, fallback `alt+1..9` | open the worker in that dashboard slot |
 | in the session view: `enter` | send to the worker (queued as a follow-up if busy) |
 | `esc` / `ctrl+q` | back to the orchestrator |
-| `ctrl+c` | abort the worker's current turn |
+| `ctrl+c` | abort the worker's current turn; queued messages move back into the input, as with pi's escape |
 | `ctrl+x` | kill the worker (asks to confirm) |
-| `↑ ↓ pgup pgdn` | scroll |
+| mouse wheel / trackpad, `↑ ↓`, `shift+↑ ↓`, `pgup pgdn` | scroll; a scrolled-up view stays put while output arrives |
+| `home` (empty input) / `ctrl+home` | top of the transcript |
+| `end` / `ctrl+end`, or sending a message | back to the live bottom |
+
+Messages sent to a busy worker (by you, the orchestrator or another worker) wait in pi's follow-up queue.
+The session view lists them dim above the input line (`queued: …`, `queued from <id>: …`) until the
+worker receives them; then they show in the transcript as usual. A message to an idle worker starts a
+turn at once and is never listed as queued.
 
 `ctrl+digit` only reaches pi on terminals with Kitty CSI-u / modifyOtherKeys (Ghostty, Kitty, WezTerm,
 iTerm2 with CSI-u). Not Terminal.app; tmux usually not even with `extended-keys`. Use `alt+digit` or `/agent`.

@@ -24,10 +24,13 @@ export default function demo(pi: ExtensionAPI): void {
 	mountUi(pi, o);
 	let timer: ReturnType<typeof setInterval> | undefined;
 
-	// Echo replies to whatever the human types in a session view.
+	// Echo replies to whatever the human types in a session view. A working worker queues the
+	// message (shown above the input) and receives it when its current reply finishes.
 	const send = o.sendFromUser.bind(o);
 	o.sendFromUser = async (id, text) => {
+		const busy = o.get(id)?.status === "working";
 		await send(id, text);
+		if (busy) return;
 		o.update(id, { status: "working" });
 		o.push(id, { role: "assistant", text: "", streaming: true });
 	};
@@ -53,6 +56,10 @@ export default function demo(pi: ExtensionAPI): void {
 				if (!last?.streaming) continue;
 				if (last.text.split(" ").length > 30) {
 					o.stream(s.id, ".", true);
+					if (o.deliverNext(s.id)) {
+						o.push(s.id, { role: "assistant", text: "", streaming: true });
+						continue;
+					}
 					o.update(s.id, { status: "idle", activity: "idle" });
 					o.report(s.id, "checkpoint", "progress");
 					if (s.id === "demo-1") setTimeout(() => o.push(s.id, { role: "assistant", text: "", streaming: true }), 2000);

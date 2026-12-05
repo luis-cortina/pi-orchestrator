@@ -181,7 +181,7 @@ describe("session view input", () => {
 		v.handleInput("\x1b[5~"); // pageUp
 		const up = v.render(80).map(strip);
 		assert.ok(!up.some((l) => l === "line-59"));
-		assert.match(up.at(-1)!, /scrolled/);
+		assert.match(up.at(-3)!, /^── ↓ \d+ more lines · end jumps to bottom ─+$/);
 		for (let i = 0; i < 500; i++) v.handleInput("\x1b[A");
 		assert.ok(v.render(80).map(strip).some((l) => l.startsWith("› task 0")));
 		for (let i = 0; i < 500; i++) v.handleInput("\x1b[6~");
@@ -202,6 +202,163 @@ describe("session view input", () => {
 		await new Promise((r) => setImmediate(r));
 		assert.deepEqual(o.killed, ["demo-1"]);
 		assert.match(host.closed[0]!, /demo-1 killed; worktree removed/);
+	});
+});
+
+describe("session view queued messages", () => {
+	const type = (v: SessionView, s: string) => [...s].forEach((ch) => v.handleInput(ch));
+	const MULTI = "first line of a long queued message\nsecond line\n\nthird ".repeat(4) + LONG;
+
+	for (const width of [40, 80, 120]) {
+		it(`fits width ${width} with long and multi-line queued messages from every sender`, () => {
+			const o = fake(2);
+			o.enqueue("demo-1", MULTI);
+			o.enqueue("demo-1", LONG, "orchestrator", "my-project-orchestrator");
+			o.enqueue("demo-1", "short", "worker", "demo-2");
+			const { v } = view(o, "demo-1", 24);
+			const lines = v.render(width);
+			assertFits(lines, width, `queued w=${width}`);
+			assert.equal(lines.length, 24);
+			const plain = lines.map(strip);
+			const at = plain.findIndex((l) => l.startsWith("queued: first line"));
+			assert.ok(at > 0, plain.join("\n"));
+			assert.ok(plain[at + 1]!.startsWith("queued from my-project-orchestrator: ".slice(0, width)));
+			if (width >= 40) assert.ok(plain[at + 2]!.startsWith("queued from demo-2: short"));
+			assert.ok(plain[at + 3]!.startsWith("> "), "the queue sits right above the input line");
+			assert.ok(plain[at - 1]!.startsWith("────"), "below the transcript rule");
+			assert.ok(!plain[at]!.includes("\n"));
+		});
+	}
+
+	it("caps the block at a third of the screen and counts the rest", () => {
+		const o = fake(1);
+		for (let i = 0; i < 20; i++) o.enqueue("demo-1", `msg ${i}`);
+		const { v } = view(o, "demo-1", 24);
+		const plain = v.render(80).map(strip);
+		assert.equal(plain.length, 24);
+		const q = plain.filter((l) => l.startsWith("queued") || l.startsWith("…"));
+		assert.equal(q.length, 6); // floor((24 - 6) / 3)
+		assert.equal(q.at(-1), "… 15 more queued");
+	});
+
+	it("appears when typed to a busy worker, updates live, and moves into the transcript on delivery", () => {
+		const o = fake(1); // demo-1 is working
+		const { v, host } = view(o);
+		type(v, "do this next");
+		v.handleInput("\r");
+		const before = host.renders;
+		let plain = v.render(80).map(strip);
+		assert.ok(plain.some((l) => l === "queued: do this next"));
+		assert.ok(!plain.some((l) => l === "› do this next"));
+		o.enqueue("demo-1", "status?", "orchestrator", "orch-0");
+		assert.ok(host.renders > before, "queue changes re-render the view");
+		plain = v.render(80).map(strip);
+		assert.deepEqual(plain.filter((l) => l.startsWith("queued")), ["queued: do this next", "queued from orch-0: status?"]);
+		o.deliverNext("demo-1");
+		plain = v.render(80).map(strip);
+		assert.deepEqual(plain.filter((l) => l.startsWith("queued")), ["queued from orch-0: status?"]);
+		assert.ok(plain.some((l) => l === "› do this next"), "delivered message is in the transcript");
+		o.deliverNext("demo-1");
+		assert.ok(!v.render(80).map(strip).some((l) => l.startsWith("queued")));
+	});
+
+	it("an idle worker gets the message directly: nothing is shown as queued", () => {
+		const o = fake(2); // demo-2 is idle
+		const { v } = view(o, "demo-2");
+		type(v, "hi");
+		v.handleInput("\r");
+		const plain = v.render(80).map(strip);
+		assert.ok(!plain.some((l) => l.startsWith("queued")));
+		assert.ok(plain.some((l) => l === "› hi"));
+	});
+
+	it("ctrl+c aborts and puts the queued messages back in the input", async () => {
+		const o = fake(1);
+		o.enqueue("demo-1", "mine\nsecond");
+		o.enqueue("demo-1", "theirs", "orchestrator", "orch-0");
+		const { v } = view(o);
+		type(v, "draft");
+		v.handleInput("\x03");
+		await new Promise((r) => setImmediate(r));
+		const plain = v.render(80).map(strip);
+		assert.ok(!plain.some((l) => l.startsWith("queued")));
+		assert.match(plain.at(-2)!, /^> mine second \[from orch-0\] theirs draft/);
+		assert.match(plain.at(-1)!, /2 queued messages moved back to the input/);
+	});
+});
+
+describe("session view scrolling", () => {
+	const wheel = (delta: number) => ({ type: "wheel" as const, button: "none" as const, x: 5, y: 5, screenX: 5, screenY: 5, width: 80, height: 20, shift: false, alt: false, ctrl: false, wheelDelta: delta });
+	function long(rows = 20) {
+		const o = fake(1);
+		for (let i = 0; i < 60; i++) o.push("demo-1", { role: "assistant", text: `line-${i}` });
+		const r = view(o, "demo-1", rows);
+		return { o, ...r };
+	}
+	const atBottom = (v: SessionView) => v.render(80).map(strip).some((l) => l === "line-59");
+	const top = (v: SessionView) => v.render(80).map(strip).some((l) => l.startsWith("› task 0"));
+
+	it("mouse wheel / trackpad scrolls and is consumed", () => {
+		const { v } = long();
+		assert.ok(atBottom(v));
+		assert.deepEqual(v.handleMouse(wheel(-3)), { handled: true, render: true });
+		assert.ok(!atBottom(v));
+		assert.match(v.render(80).map(strip).at(-3)!, /↓ 3 more lines/);
+		v.handleMouse(wheel(3));
+		assert.ok(atBottom(v));
+		v.handleMouse(wheel(50)); // past the bottom clamps
+		assert.ok(atBottom(v));
+		assert.equal(v.handleMouse({ ...wheel(0), type: "click" }), undefined, "clicks are left to pi");
+	});
+
+	it("shift+up/down scroll by a line and do not reach the input", () => {
+		const { v } = long();
+		v.handleInput("\x1b[1;2A"); // shift+up
+		v.handleInput("\x1b[1;2A");
+		const plain = v.render(80).map(strip);
+		assert.match(plain.at(-3)!, /↓ 2 more lines/);
+		assert.equal(plain.at(-2)!.trim(), ">");
+		v.handleInput("\x1b[1;2B"); // shift+down
+		assert.match(v.render(80).map(strip).at(-3)!, /↓ 1 more line /);
+	});
+
+	it("home goes to the top when the input is empty; end and ctrl+end go back to the bottom", () => {
+		const { v } = long();
+		v.handleInput("\x1b[H"); // home
+		assert.ok(top(v));
+		v.handleInput("\x1b[F"); // end
+		assert.ok(atBottom(v));
+		v.handleInput("\x1b[1;5H"); // ctrl+home
+		assert.ok(top(v));
+		v.handleInput("\x1b[1;5F"); // ctrl+end
+		assert.ok(atBottom(v));
+		[..."abc"].forEach((c) => v.handleInput(c));
+		v.handleInput("\x1b[H"); // home with text: moves the cursor, does not scroll
+		assert.ok(atBottom(v));
+		v.handleInput("X");
+		assert.match(v.render(80).map(strip).at(-2)!, /^> Xabc/);
+	});
+
+	it("stays put while output streams in when scrolled up; follows it at the bottom", () => {
+		const { o, v } = long();
+		v.handleInput("\x1b[5~"); // pageUp
+		const before = v.render(80).map(strip).slice(3, 10);
+		for (let i = 0; i < 5; i++) o.push("demo-1", { role: "assistant", text: `new-${i}` });
+		assert.deepEqual(v.render(80).map(strip).slice(3, 10), before, "scrolled view does not move");
+		v.handleInput("\x1b[F");
+		assert.ok(v.render(80).map(strip).some((l) => l === "new-4"));
+		o.push("demo-1", { role: "assistant", text: "newest" });
+		assert.ok(v.render(80).map(strip).some((l) => l === "newest"), "at the bottom it follows");
+	});
+
+	it("sending a message jumps back to the bottom", () => {
+		const { v } = long();
+		v.handleInput("\x1b[5~");
+		assert.ok(!atBottom(v));
+		[..."hey"].forEach((c) => v.handleInput(c));
+		v.handleInput("\r");
+		const plain = v.render(80).map(strip);
+		assert.ok(!plain.some((l) => l.includes("more line")));
 	});
 });
 

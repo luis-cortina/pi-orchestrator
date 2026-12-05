@@ -3,7 +3,7 @@
  * session has started in a git repo (and is rebuilt on session replacement), so this delegates
  * to whichever Manager is attached and keeps UI listeners across re-attachment.
  */
-import type { Orchestrator, OrchestratorChange, SessionRecord, TranscriptItem } from "../types.ts";
+import type { Orchestrator, OrchestratorChange, QueuedMessage, SessionRecord, TranscriptItem } from "../types.ts";
 import type { Manager } from "./manager.ts";
 
 export class OrchestratorFacade implements Orchestrator {
@@ -46,6 +46,9 @@ export class OrchestratorFacade implements Orchestrator {
 	transcript(id: string): readonly TranscriptItem[] {
 		return this.manager?.transcript(id) ?? [];
 	}
+	queued(id: string): readonly QueuedMessage[] {
+		return this.manager?.queued(id) ?? [];
+	}
 	onChange(listener: (e: OrchestratorChange) => void): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
@@ -53,7 +56,7 @@ export class OrchestratorFacade implements Orchestrator {
 	sendFromUser(id: string, text: string): Promise<void> {
 		return this.must().sendFromUser(id, text);
 	}
-	abort(id: string): Promise<void> {
+	abort(id: string): Promise<readonly QueuedMessage[]> {
 		return this.must().abort(id);
 	}
 	markViewed(id: string): void {
