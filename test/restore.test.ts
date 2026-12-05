@@ -90,7 +90,7 @@ test("killed and crashed workers are not interrupted and do not come back", asyn
 		assert.ok(!restoredIds.includes(killed.id), "a killed worker is not restored");
 		assert.equal(h2.m.get(killed.id)?.status, "terminated");
 		assert.equal(h2.m.get(crashedNow!.id)?.status, "exited");
-		assert.equal(h2.m.get(crashedNow!.id)?.interrupted, undefined);
+		assert.ok(h2.m.get(crashedNow!.id)?.restoreError, "it keeps its restore error (orch_restore retries it by hand)");
 		await h2.m.shutdown();
 	} finally {
 		h.cleanup();
@@ -213,7 +213,7 @@ test("restore failure: worker left exited with the error, reported once, not ret
 		const rb = h1.m.get(b.id)!;
 		assert.equal(rb.status, "exited");
 		assert.match(rb.restoreError ?? "", /unknown model/);
-		assert.equal(rb.interrupted, undefined);
+		assert.ok(rb.interrupted, "the interruption is kept for orch_restore; restoreError keeps it out of later passes");
 		assert.equal(h1.delivered.length, 1, "a failure starts one orchestrator turn");
 		assert.equal(h1.delivered[0].trigger, true);
 		assert.equal(h1.delivered[0].entries.length, 1);
@@ -336,7 +336,8 @@ test("a shutdown during a restore pass keeps the not-yet-restored workers interr
 		const pass = h1.m.autoRestore();
 		await new Promise((r) => setTimeout(r, 10));
 		await h1.m.shutdown("reload");
-		await pass;
+		assert.equal(await pass, undefined, "no notice from a session that is shutting down");
+		assert.equal(h1.m.takeInbox(), undefined, "nothing added to its inbox");
 		assert.equal(h1.host.starts.length, 1, "the shutdown does not wait for the rest of the pass to start");
 		const disk = registryFile(h).sessions;
 		assert.equal(disk.filter((r) => r.interrupted?.midTurn).length, 4, "every worker is still due for a restore, mid-turn");
@@ -389,6 +390,101 @@ test("a live owner's workers are not marked interrupted when another process loa
 		writeFileSync(file, JSON.stringify(disk));
 		const peek = new Registry(h.repo, h.home, { pid: 2 });
 		assert.equal(peek.get(a.id)?.interrupted, undefined);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("failed auto-restore keeps the mid-turn state and queue: orch_restore continues, then re-queues in order", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		const a = await h.m.spawn({ name: "a", prompt: "t" });
+		touchSession(h, a.id);
+		await h.m.sendFromUser(a.id, "typed by the human");
+		await h.m.shutdown("reload");
+
+		const h1 = await reopen(h);
+		h1.host.failNext = true;
+		const s = await h1.m.autoRestore();
+		assert.deepEqual(s?.failed.map((f) => f.id), [a.id]);
+		const r = h1.m.get(a.id)!;
+		assert.equal(r.interrupted?.midTurn, true);
+		assert.deepEqual(r.interrupted?.queued.map((q) => q.text), ["typed by the human"]);
+		assert.equal(await h1.m.autoRestore(), undefined, "not retried automatically");
+		await h1.m.shutdown("reload");
+		const h2 = await reopen(h);
+		assert.equal(await h2.m.autoRestore(), undefined, "nor after the next reload");
+		assert.equal(h2.host.starts.length, 0);
+
+		await h2.m.restore(a.id);
+		const w = h2.host.h(a.id);
+		assert.deepEqual(w.sent, [continuationMessage("reload")]);
+		assert.deepEqual(w.followUps, ["typed by the human"]);
+		assert.deepEqual(h2.m.queued(a.id).map((q) => [q.text, q.from]), [["typed by the human", "user"]]);
+		assert.equal(h2.m.get(a.id)?.interrupted, undefined);
+		assert.equal(h2.m.get(a.id)?.restoreError, undefined);
+		await h2.m.shutdown();
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("a worker killed during a restore pass is not restored, not reported, and left with no session running", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		const ids: string[] = [];
+		for (let i = 0; i < 3; i++) ids.push((await h.m.spawn({ name: `w${i}`, prompt: "t" })).id);
+		// keep every worktree dirty so the kill keeps them (the harder case: the start can proceed)
+		for (const id of ids) sh(h.m.get(id)!.worktreePath, "echo x > dirty.txt");
+		await h.m.shutdown("reload");
+
+		const h1 = await reopen(h, { restoreConcurrency: 1 });
+		h1.host.startDelayMs = 40;
+		const pass = h1.m.autoRestore();
+		await new Promise((r) => setTimeout(r, 10)); // ids[0] is starting, ids[1] and ids[2] wait for the lane
+		const k0 = await h1.m.kill(ids[0]); // kill lands while its start is in flight
+		const k2 = await h1.m.kill(ids[2]); // kill lands while it waits for a lane
+		assert.ok(k0.worktreePreserved && k2.worktreePreserved);
+		const s = await pass;
+
+		assert.deepEqual(s?.continuing, [ids[1]]);
+		assert.deepEqual(s?.failed, []);
+		assert.equal(s?.text, "restored 1 worker after reload (1 continuing)");
+		assert.equal(h1.delivered.length, 0, "no orchestrator turn for workers the user killed");
+		assert.ok(h1.host.h(ids[0]).disposed, "the session started for the killed worker is stopped");
+		assert.deepEqual(h1.host.h(ids[0]).sent, [], "and never got work");
+		assert.equal(h1.host.handles.has(ids[2]), false, "never started");
+		for (const id of [ids[0], ids[2]]) {
+			assert.equal(h1.m.get(id)?.status, "terminated");
+			assert.equal(h1.m.get(id)?.interrupted, undefined);
+		}
+		assert.equal(h1.m.hasRunningWorkers(), true);
+		await h1.m.shutdown();
+		assert.ok(h1.host.h(ids[1]).disposed);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("a worker waiting on input comes back as needs-input, without a message", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		const a = await h.m.spawn({ name: "a", prompt: "t" });
+		touchSession(h, a.id);
+		await h.host.h(a.id).tool("orch_report", { kind: "needs_input", note: "which DB?" });
+		h.host.h(a.id).finish();
+		assert.equal(h.m.get(a.id)?.status, "needs_input");
+		await h.m.shutdown("reload");
+
+		const h1 = await reopen(h);
+		const s = await h1.m.autoRestore();
+		assert.deepEqual(s?.idle, [a.id]);
+		assert.equal(h1.m.get(a.id)?.status, "needs_input");
+		assert.deepEqual(h1.host.h(a.id).sent, []);
+		await h1.m.shutdown();
 	} finally {
 		h.cleanup();
 	}

@@ -37,6 +37,8 @@ export interface InterruptedState {
 	 * (as Orchestrator.queued shows it) plus `wire`, the text exactly as the worker gets it.
 	 */
 	queued: Array<QueuedMessage & { wire: string }>;
+	/** It had asked for input (needs_input / stuck) and was waiting: it comes back that way. */
+	waitingInput?: boolean;
 }
 
 export interface SessionRecord {

@@ -134,7 +134,13 @@ export class Registry {
 		for (const r of data.sessions ?? []) {
 			if (!r.terminated && r.activity !== "exited") {
 				if (ownerGone && !r.interrupted)
-					r.interrupted = { at: r.lastActivityAt, reason: "host_exited", midTurn: r.activity === "active", queued: [] };
+					r.interrupted = {
+						at: r.lastActivityAt,
+						reason: "host_exited",
+						midTurn: r.activity === "active",
+						queued: [],
+						waitingInput: r.activity === "waiting_input",
+					};
 				r.activity = "exited";
 			}
 			r.status = deriveStatus(r);
