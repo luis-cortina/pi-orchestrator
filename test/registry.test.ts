@@ -34,6 +34,7 @@ test("id and slot allocation, persistence, exited on reload", () => {
 	const t = tempRepo();
 	try {
 		const r = new Registry(t.repo, t.home);
+		assert.equal(r.claim(), undefined);
 		const a = r.add({ ...base, id: r.nextId(), index: r.nextIndex(), name: "a", activity: "active" });
 		const b = r.add({ ...base, id: r.nextId(), index: r.nextIndex(), name: "b", activity: "idle" });
 		assert.deepEqual([a.id, a.index, b.id, b.index], ["my-project-1", 1, "my-project-2", 2]);
@@ -41,6 +42,7 @@ test("id and slot allocation, persistence, exited on reload", () => {
 		r.update(a.id, { terminated: true, index: 0 });
 		assert.equal(r.nextIndex(), 1, "freed slot is reused");
 		assert.deepEqual(r.live().map((x) => x.id), ["my-project-2"]);
+		r.release();
 
 		const again = new Registry(t.repo, t.home);
 		assert.equal(again.get("my-project-2")?.activity, "exited", "live sessions come back exited");
@@ -71,15 +73,52 @@ test("one orchestrator per repo: decided on disk, even for processes started ear
 		assert.equal(disk.owner.pid, 1);
 		assert.deepEqual(disk.sessions.map((r: { id: string }) => r.id), [id1], "non-owner never writes");
 		assert.equal(b.nextId(), "my-project-2", "ids are allocated from the on-disk counter: no reuse");
+	} finally {
+		t.cleanup();
+	}
+});
 
-		// once the owner is gone, b can claim, and its save keeps what a wrote
-		a.release();
-		assert.equal(b.claim("s"), undefined);
-		b.update("stale", { name: "b2" });
-		const after = JSON.parse(readFileSync(join(a.dir, "registry.json"), "utf8"));
-		assert.deepEqual(after.sessions.map((r: { id: string }) => r.id).sort(), [id1, "stale"].sort());
-		assert.ok(after.counter >= 2);
-		assert.equal(b.claim("s"), undefined, "re-claim by the owner is fine");
+/** Scenario: B starts first and loads w1; A owns the repo, changes w1 and quits; B must not revert it. */
+function staleProcessScenario(t: ReturnType<typeof tempRepo>) {
+	const seed = new Registry(t.repo, t.home, { pid: 1 });
+	seed.claim();
+	seed.add({ ...base, id: "w1", index: 1, name: "w1", activity: "active" });
+	seed.release();
+	const b = new Registry(t.repo, t.home); // loads w1 as exited, slot 1
+	const a = new Registry(t.repo, t.home, { pid: 1 });
+	assert.equal(a.claim(), undefined);
+	a.update("w1", { name: "renamed", lastReport: { kind: "done", note: "ok", at: 1 }, sessionFile: "/s/w1.jsonl" });
+	a.update("w1", { terminated: true, index: 0 });
+	a.release();
+	const onDisk = () => JSON.parse(readFileSync(join(a.dir, "registry.json"), "utf8")).sessions.find((r: { id: string }) => r.id === "w1");
+	return { a, b, onDisk };
+}
+
+test("a process that never owned the repo cannot revert newer state: flush alone", () => {
+	const t = tempRepo();
+	try {
+		const { b, onDisk } = staleProcessScenario(t);
+		b.update("w1", { unread: 3 }, { lazy: true }); // e.g. the UI touched its stale copy
+		b.flush();
+		assert.deepEqual([onDisk().name, onDisk().terminated, onDisk().sessionFile], ["renamed", true, "/s/w1.jsonl"]);
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("a process that never owned the repo cannot revert newer state: taking ownership reloads from disk", () => {
+	const t = tempRepo();
+	try {
+		const { b, onDisk } = staleProcessScenario(t);
+		let notified = 0;
+		b.onChange(() => notified++);
+		assert.equal(b.claim(), undefined);
+		assert.ok(notified > 0, "listeners hear about the reloaded view");
+		const w1 = b.get("w1")!;
+		assert.deepEqual([w1.name, w1.status, w1.index, w1.lastReport?.kind], ["renamed", "terminated", 0, "done"], "b's view now matches disk");
+		assert.deepEqual(b.live(), []);
+		b.add({ ...base, id: "w2", index: b.nextIndex(), name: "w2", activity: "idle" });
+		assert.deepEqual([onDisk().name, onDisk().terminated, onDisk().lastReport.kind, onDisk().sessionFile], ["renamed", true, "done", "/s/w1.jsonl"]);
 	} finally {
 		t.cleanup();
 	}
@@ -102,7 +141,7 @@ test("corrupt registry.json is reported as such", () => {
 	const t = tempRepo();
 	try {
 		const r = new Registry(t.repo, t.home);
-		r.save();
+		r.claim();
 		writeFileSync(join(r.dir, "registry.json"), "{ not json");
 		assert.throws(() => new Registry(t.repo, t.home), /cannot read .*registry\.json.*Fix or remove/);
 	} finally {
@@ -114,6 +153,7 @@ test("lazy updates are debounced until flush", () => {
 	const t = tempRepo();
 	try {
 		const r = new Registry(t.repo, t.home);
+		r.claim();
 		r.add({ ...base, id: "x-1", index: 1, name: "a", activity: "idle" });
 		let notified = 0;
 		r.onChange(() => notified++);

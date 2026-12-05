@@ -107,9 +107,12 @@ export class Registry {
 		}
 	}
 
-	/** Load from disk. Sessions that were live when the previous process ended come back as exited. */
-	private load(): void {
-		const data = this.readDisk();
+	/**
+	 * (Re)load from disk, replacing what is in memory. Sessions recorded as live come back as exited:
+	 * they are not running in this process (it only loads when it starts or takes ownership).
+	 */
+	private load(data = this.readDisk()): void {
+		this.records.clear();
 		if (!data) return;
 		this.counter = data.counter ?? 0;
 		this.owner = data.owner;
@@ -127,14 +130,14 @@ export class Registry {
 	}
 
 	/**
-	 * Persist. Re-reads the file first: the id counter never goes backwards and records this process
-	 * has not seen are kept. A process that does not own the registry while another live process
-	 * does never writes (its in-memory view may be stale).
+	 * Persist. Only the process that owns the registry on disk writes: anyone else's in-memory view
+	 * may be stale, so their changes stay in memory. Re-reads the file first so the id counter never
+	 * goes backwards and records this process has not seen are kept.
 	 */
 	save(): void {
 		const disk = this.readDisk();
-		if (this.otherOwner(disk) !== undefined) return;
-		this.write(disk, disk ? disk.owner : this.owner);
+		if (disk?.owner?.pid !== this.pid) return;
+		this.write(disk, disk.owner);
 	}
 
 	private write(disk: RegistryFile | undefined, owner: RegistryFile["owner"]): void {
@@ -158,7 +161,11 @@ export class Registry {
 		const disk = this.readDisk();
 		const other = this.otherOwner(disk);
 		if (other !== undefined) return other;
+		const takingOver = disk?.owner?.pid !== this.pid;
+		// taking over: what is on disk is newer than anything this process loaded or changed meanwhile
+		if (takingOver) this.load(disk);
 		this.write(disk, { pid: this.pid, sessionFile });
+		if (takingOver) for (const l of this.listeners) l();
 		return undefined;
 	}
 
