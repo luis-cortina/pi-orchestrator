@@ -1,0 +1,126 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { SessionHost, StartOptions, WorkerEvent, WorkerHandle } from "../../src/core/host.ts";
+import { Inbox, type InboxEntry } from "../../src/core/inbox.ts";
+import { Manager } from "../../src/core/manager.ts";
+import { Registry } from "../../src/core/registry.ts";
+
+export const GIT_ENV = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
+Object.assign(process.env, GIT_ENV);
+
+export function sh(cwd: string, cmd: string): string {
+	return execFileSync("sh", ["-c", cmd], { cwd, env: { ...process.env, ...GIT_ENV } }).toString().trim();
+}
+
+/** A temp dir holding a git repo (`<dir>/my-project`, branch main, one commit) and a state home. */
+export function tempRepo(): { dir: string; repo: string; home: string; cleanup: () => void } {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-orch-test-")));
+	const repo = join(dir, "my-project");
+	sh(dir, `mkdir -p ${repo} && cd ${repo} && git init -q -b main && echo hi > README.md && git add . && git commit -qm init`);
+	return { dir, repo, home: join(dir, "home"), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+export class FakeHandle implements WorkerHandle {
+	sessionFile: string | undefined;
+	history: WorkerEvent[] = [];
+	busy = false;
+	sent: string[] = [];
+	followUps: string[] = [];
+	aborted = 0;
+	disposed = false;
+	lastText: string | undefined;
+	readonly opts: StartOptions;
+	readonly emit: (e: WorkerEvent) => void;
+	constructor(opts: StartOptions, emit: (e: WorkerEvent) => void) {
+		this.opts = opts;
+		this.emit = emit;
+		this.sessionFile = opts.sessionFile ?? join(opts.sessionDir, `${opts.id}.jsonl`);
+	}
+	isBusy() {
+		return this.busy;
+	}
+	send(text: string) {
+		if (this.busy) this.followUps.push(text);
+		else {
+			this.sent.push(text);
+			this.busy = true;
+			this.emit({ type: "run_start" });
+			this.emit({ type: "user", text });
+		}
+	}
+	/** Finish the current run with an assistant reply. */
+	finish(reply = "ok", aborted = false) {
+		this.lastText = reply;
+		this.emit({ type: "assistant", text: reply, done: true });
+		this.busy = false;
+		this.emit({ type: "settled", aborted });
+	}
+	async abort() {
+		this.aborted++;
+		if (this.busy) this.finish("", true);
+	}
+	dispose() {
+		this.disposed = true;
+	}
+	lastAssistantText() {
+		return this.lastText;
+	}
+	/** Call one of this worker's tools by name, as the model would. */
+	async tool(name: string, params: unknown) {
+		const t = this.opts.tools.find((x) => x.name === name);
+		if (!t) throw new Error(`no tool ${name}`);
+		return t.execute("call", params, undefined, undefined, undefined as never);
+	}
+}
+
+export class FakeHost implements SessionHost {
+	handles = new Map<string, FakeHandle>();
+	starts: StartOptions[] = [];
+	failNext = false;
+	badModels = new Set<string>();
+	history: WorkerEvent[] = [];
+	async checkModel(model: string): Promise<void> {
+		if (this.badModels.has(model)) throw new Error(`unknown model "${model}"`);
+	}
+	async start(opts: StartOptions, onEvent: (e: WorkerEvent) => void): Promise<WorkerHandle> {
+		this.starts.push(opts);
+		if (this.failNext) {
+			this.failNext = false;
+			throw new Error("boom");
+		}
+		const h = new FakeHandle(opts, onEvent);
+		if (opts.sessionFile) h.history = this.history;
+		this.handles.set(opts.id, h);
+		return h;
+	}
+	h(id: string): FakeHandle {
+		const h = this.handles.get(id);
+		if (!h) throw new Error(`no handle ${id}`);
+		return h;
+	}
+}
+
+export interface Harness {
+	m: Manager;
+	host: FakeHost;
+	registry: Registry;
+	delivered: Array<{ text: string; entries: InboxEntry[]; trigger: boolean }>;
+	orch: { idle: boolean };
+	repo: string;
+	home: string;
+	cleanup: () => void;
+}
+
+export async function harness(): Promise<Harness> {
+	const t = tempRepo();
+	const registry = new Registry(t.repo, t.home);
+	const host = new FakeHost();
+	const delivered: Harness["delivered"] = [];
+	const orch = { idle: true };
+	const inbox = new Inbox({ isIdle: () => orch.idle, deliver: (text, entries, trigger) => delivered.push({ text, entries, trigger }) });
+	const { workerTools } = await import("../../src/core/tools.ts");
+	const m: Manager = new Manager({ registry, host, inbox, workerTools: (id) => workerTools(m, id), defaultModel: () => "test/model" });
+	return { m, host, registry, delivered, orch, repo: t.repo, home: t.home, cleanup: t.cleanup };
+}
