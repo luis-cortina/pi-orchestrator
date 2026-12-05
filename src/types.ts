@@ -21,6 +21,26 @@ export interface SessionReport {
 	at: number;
 }
 
+/**
+ * Set on a worker that was running when the host pi session shut down (/reload, quit, session
+ * switch) or when the pi process that ran it died. Such a worker is restored automatically.
+ * Never set for a worker that was killed or that was not running. Cleared once a restore starts.
+ */
+export interface InterruptedState {
+	at: number;
+	/** session_shutdown reason ("reload" | "quit" | "new" | "resume" | "fork"), or "host_exited". */
+	reason: string;
+	/** It was running a turn or had queued messages when it was stopped. */
+	midTurn: boolean;
+	/**
+	 * Messages that were queued for it and not yet delivered, in delivery order: who sent each
+	 * (as Orchestrator.queued shows it) plus `wire`, the text exactly as the worker gets it.
+	 */
+	queued: Array<QueuedMessage & { wire: string }>;
+	/** It had asked for input (needs_input / stuck) and was waiting: it comes back that way. */
+	waitingInput?: boolean;
+}
+
 /** CI roll-up of a PR's current head: "none" = no checks reported. */
 export type CiState = "none" | "pending" | "passing" | "failing";
 export type Mergeability = "mergeable" | "conflicting" | "unknown";
@@ -95,6 +115,10 @@ export interface SessionRecord {
 	sessionFile?: string;
 	/** Transcript events since the user last viewed this session. */
 	unread: number;
+	/** Stopped by a host shutdown; pending automatic restore. */
+	interrupted?: InterruptedState;
+	/** Why the last automatic restore of this worker failed (cleared by a successful restore). */
+	restoreError?: string;
 	/** Base branch the worker's PR targets (e.g. "main"). */
 	base?: string;
 	/** The worker pushes its branch and opens a PR when done. Undefined = false (older records). */

@@ -59,8 +59,17 @@ interface RegistryFile {
 	counter: number;
 	/** The pi process currently running the orchestrator for this repo ("one orchestrator per repo"). */
 	owner?: { pid: number; sessionFile?: string };
+	/** Repo-wide orchestrator settings (absent = defaults). */
+	settings?: Partial<OrchestratorSettings>;
 	sessions: SessionRecord[];
 }
+
+export interface OrchestratorSettings {
+	/** Bring back workers interrupted by a reload / restart automatically (default true). */
+	autoRestore: boolean;
+}
+
+export const DEFAULT_SETTINGS: OrchestratorSettings = { autoRestore: true };
 
 export class Registry {
 	readonly dir: string;
@@ -68,6 +77,7 @@ export class Registry {
 	private file: string;
 	private counter = 0;
 	private owner: RegistryFile["owner"];
+	private settingsData: OrchestratorSettings = { ...DEFAULT_SETTINGS };
 	private records = new Map<string, SessionRecord>();
 	private listeners = new Set<(id?: string) => void>();
 	private saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -110,14 +120,29 @@ export class Registry {
 	/**
 	 * (Re)load from disk, replacing what is in memory. Sessions recorded as live come back as exited:
 	 * they are not running in this process (it only loads when it starts or takes ownership).
+	 * If the process that ran them is gone without having shut them down (killed, crashed), they
+	 * are marked interrupted so they are restored like after a clean shutdown.
 	 */
 	private load(data = this.readDisk()): void {
 		this.records.clear();
+		this.settingsData = { ...DEFAULT_SETTINGS, ...data?.settings };
 		if (!data) return;
 		this.counter = data.counter ?? 0;
 		this.owner = data.owner;
+		const o = data.owner;
+		const ownerGone = !o || o.pid === this.pid || !pidAlive(o.pid);
 		for (const r of data.sessions ?? []) {
-			if (!r.terminated && r.activity !== "exited") r.activity = "exited";
+			if (!r.terminated && r.activity !== "exited") {
+				if (ownerGone && !r.interrupted)
+					r.interrupted = {
+						at: r.lastActivityAt,
+						reason: "host_exited",
+						midTurn: r.activity === "active",
+						queued: [],
+						waitingInput: r.activity === "waiting_input",
+					};
+				r.activity = "exited";
+			}
 			r.status = deriveStatus(r);
 			this.records.set(r.id, r);
 		}
@@ -147,7 +172,7 @@ export class Registry {
 		}
 		this.owner = owner;
 		mkdirSync(this.dir, { recursive: true });
-		const data: RegistryFile = { version: 1, counter: this.counter, owner, sessions: [...this.records.values()] };
+		const data: RegistryFile = { version: 1, counter: this.counter, owner, settings: this.settingsData, sessions: [...this.records.values()] };
 		const tmp = `${this.file}.${process.pid}.tmp`;
 		writeFileSync(tmp, JSON.stringify(data, null, 2));
 		renameSync(tmp, this.file);
@@ -177,6 +202,17 @@ export class Registry {
 	release(): void {
 		const disk = this.readDisk();
 		if (disk?.owner?.pid === this.pid) this.write(disk, undefined);
+	}
+
+	get settings(): Readonly<OrchestratorSettings> {
+		return this.settingsData;
+	}
+
+	/** Change a setting; persisted like everything else (only by the owner). */
+	setSettings(patch: Partial<OrchestratorSettings>): OrchestratorSettings {
+		this.settingsData = { ...this.settingsData, ...patch };
+		this.changed();
+		return this.settingsData;
 	}
 
 	onChange(listener: (id?: string) => void): () => void {

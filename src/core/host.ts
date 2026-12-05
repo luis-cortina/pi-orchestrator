@@ -125,6 +125,9 @@ export class SdkSessionHost implements SessionHost {
 			else if (m.role === "assistant") {
 				const text = textOf(m.content);
 				if (text) history.push({ type: "assistant", text, done: true });
+				if (Array.isArray(m.content))
+					for (const c of m.content as Array<{ type?: string; id?: string; name?: string; arguments?: unknown }>)
+						if (c?.type === "toolCall") history.push({ type: "tool_start", id: c.id ?? "", name: c.name ?? "tool", args: c.arguments });
 			} else if (m.role === "toolResult")
 				history.push({ type: "tool_end", id: m.toolCallId ?? "", name: m.toolName ?? "tool", text: textOf(m.content), isError: !!m.isError });
 		}

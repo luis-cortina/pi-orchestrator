@@ -95,11 +95,20 @@ export class FakeHost implements SessionHost {
 	failNext = false;
 	badModels = new Set<string>();
 	history: WorkerEvent[] = [];
+	/** Make start() take this long (to observe concurrent starts). */
+	startDelayMs = 0;
+	running = 0;
+	maxRunning = 0;
 	async checkModel(model: string): Promise<void> {
 		if (this.badModels.has(model)) throw new Error(`unknown model "${model}"`);
 	}
 	async start(opts: StartOptions, onEvent: (e: WorkerEvent) => void): Promise<WorkerHandle> {
 		this.starts.push(opts);
+		if (this.startDelayMs) {
+			this.maxRunning = Math.max(this.maxRunning, ++this.running);
+			await new Promise((r) => setTimeout(r, this.startDelayMs));
+			this.running--;
+		}
 		if (this.failNext) {
 			this.failNext = false;
 			throw new Error("boom");
@@ -127,7 +136,9 @@ export interface Harness {
 	cleanup: () => void;
 }
 
-export async function harness(opts: { publishDefault?: () => Promise<boolean>; at?: { repo: string; home: string; cleanup: () => void }; host?: FakeHost } = {}): Promise<Harness> {
+export async function harness(
+	opts: { publishDefault?: () => Promise<boolean>; at?: { repo: string; home: string; cleanup: () => void }; host?: FakeHost; restoreConcurrency?: number } = {},
+): Promise<Harness> {
 	const t = opts.at ?? tempRepo();
 	const registry = new Registry(t.repo, t.home);
 	const host = opts.host ?? new FakeHost();
@@ -135,6 +146,15 @@ export async function harness(opts: { publishDefault?: () => Promise<boolean>; a
 	const orch = { idle: true };
 	const inbox = new Inbox({ isIdle: () => orch.idle, deliver: (text, entries, trigger) => delivered.push({ text, entries, trigger }) });
 	const { workerTools } = await import("../../src/core/tools.ts");
-	const m: Manager = new Manager({ registry, host, inbox, workerTools: (id) => workerTools(m, id), defaultModel: () => "test/model", publishDefault: opts.publishDefault });
+	const m: Manager = new Manager({
+		registry,
+		host,
+		inbox,
+		workerTools: (id) => workerTools(m, id),
+		defaultModel: () => "test/model",
+		publishDefault: opts.publishDefault,
+		restoreConcurrency: opts.restoreConcurrency,
+		restoreStaggerMs: 0,
+	});
 	return { m, host, registry, delivered, orch, repo: t.repo, home: t.home, cleanup: t.cleanup };
 }

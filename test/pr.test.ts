@@ -350,11 +350,17 @@ test("hold: no CI or behind-base nudge while waiting on input or exited; the con
 		assert.match(nudges(s)[1], /CI is failing/);
 		assert.match(nudges(s)[2], /behind its base branch main/);
 
-		// exited (pi shut down): nothing is delivered, but the PR is still tracked
+		// exited (pi shut down): the still-queued behind-base nudge moves into the restore marker
+		// (re-delivered after a restore); nothing new is delivered, but the PR is still tracked
 		await s.m.shutdown();
+		assert.equal(nudges(s).length, 2);
+		assert.deepEqual(
+			s.m.get(s.id)?.interrupted?.queued.map((q) => q.wire.startsWith(SYSTEM_FRAME) && /behind its base branch/.test(q.wire)),
+			[true],
+		);
 		s.gh.prs[BRANCH] = [ghPr({ headRefOid: "eeeeeee", statusCheckRollup: [failing("build", 9, 9)] })];
 		await s.poll();
-		assert.equal(nudges(s).length, 3);
+		assert.equal(nudges(s).length, 2);
 		assert.equal(s.m.get(s.id)?.pr?.headSha, "eeeeeee");
 	} finally {
 		s.cleanup();
@@ -550,10 +556,17 @@ test("persistence: PR state and nudge dedup survive a pi restart", async () => {
 		assert.equal(h2.m.get(s.id)?.prFeedback?.ciNudges, 1);
 		h2.m.claim();
 		await h2.m.restore(s.id);
-		h2.host.h(s.id).finish();
+		// the conflict nudge was still queued at shutdown: the restore re-delivers it once, after the
+		// continuation message (here the saved task), without counting it again
+		const w2 = h2.host.h(s.id);
+		assert.deepEqual(w2.sent, ["task"], "no session file in this fake: the saved task first, then the queue");
+		assert.deepEqual(w2.followUps.map((t) => /There are merge conflicts/.test(t)), [true]);
+		w2.followUps = [];
+		w2.finish();
 		const s2 = await setup(h2);
 		await s2.poll();
-		assert.deepEqual(nudges(s2), [], "same failure and same conflict: nothing re-sent after restart");
+		assert.deepEqual(nudges(s2), [], "same failure and same conflict: nothing re-sent by the observer after restart");
+		assert.equal(h2.m.get(s.id)?.prFeedback?.ciNudges, 1, "the re-delivered nudge is not counted against the CI budget again");
 		assert.equal(s2.inbox().length, 0, "the PR is not announced again");
 
 		s2.gh.prs[BRANCH] = [ghPr({ headRefOid: "new", statusCheckRollup: [failing("build", 5, 6)], mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" })];
@@ -767,5 +780,57 @@ test("PR base: origin/<x>, local or origin branches, else the default branch (sh
 		assert.match(h.host.starts[0].appendSystemPrompt, /gh pr create --base main/);
 	} finally {
 		h.cleanup();
+	}
+});
+
+// ---- with auto-restore ----------------------------------------------------------------------------
+
+test("auto-restore + PR loop: PR state survives, a queued nudge is re-delivered once and not re-counted, the observer resumes", async () => {
+	const s = await setup();
+	try {
+		s.push();
+		s.gh.prs[BRANCH] = [ghPr({ statusCheckRollup: [failing()] })];
+		await s.poll(); // the CI nudge starts a turn
+		s.gh.prs[BRANCH] = [ghPr({ statusCheckRollup: [failing()], mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" })];
+		await s.poll(); // the conflict nudge is queued behind it
+		assert.equal(nudges(s).length, 2);
+		assert.equal(s.m.get(s.id)?.prFeedback?.ciNudges, 1);
+		const sf = s.m.get(s.id)!.sessionFile!;
+		sh(s.repo, `mkdir -p "$(dirname '${sf}')" && echo {} > '${sf}'`); // a real session file: native resume
+		await s.m.shutdown("reload");
+		s.registry.release();
+
+		// the reloaded extension: fresh registry + manager from disk, auto-restore, then the observer
+		const h2 = await harness({ at: { repo: s.repo, home: s.home, cleanup: () => {} }, host: new FakeHost() });
+		h2.m.claim();
+		const summary = await h2.m.autoRestore();
+		assert.deepEqual(summary?.continuing, [s.id]);
+		const w = h2.host.h(s.id);
+		assert.match(w.sent[0], /^\[from orchestrator system\] Your session was interrupted by a reload of the host/);
+		assert.deepEqual(w.followUps.length, 1);
+		assert.match(w.followUps[0], /^\[from orchestrator system\] There are merge conflicts/, "the queued nudge is re-delivered once, after the continuation");
+		assert.deepEqual(h2.m.queued(s.id).map((q) => [q.from, q.fromId]), [["orchestrator", "orchestrator system"]], "still shown as from the orchestrator system");
+
+		const r = h2.m.get(s.id)!;
+		assert.equal(r.pr?.number, 7, "persisted PR state survives the restore");
+		assert.equal(r.pr?.mergeable, "conflicting");
+		assert.equal(r.prFeedback?.ciNudges, 1, "the re-delivered nudge is not counted against the CI budget again");
+		assert.equal(r.prFeedback?.conflictSent, true);
+
+		w.deliverFollowUp();
+		w.finish();
+		const s2 = await setup(h2);
+		await s2.poll();
+		assert.deepEqual(nudges(s2), [], "same failure and same conflict: the observer does not send them again");
+
+		// the observer works for the restored worker: a new failure on a new head reaches it
+		s2.gh.prs[BRANCH] = [ghPr({ headRefOid: "new", statusCheckRollup: [failing("build", 5, 6)] })];
+		await s2.poll();
+		assert.equal(nudges(s2).length, 1);
+		assert.match(nudges(s2)[0], /CI is failing/);
+		assert.equal(h2.m.get(s.id)?.prFeedback?.ciNudges, 2, "the budget carries over: counted once per nudge");
+		await h2.m.shutdown();
+	} finally {
+		s.cleanup();
 	}
 });

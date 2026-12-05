@@ -3,11 +3,11 @@
  * Implements the Orchestrator facade the UI consumes. Knows nothing about pi's UI.
  */
 import { existsSync } from "node:fs";
-import type { Orchestrator, OrchestratorChange, QueuedMessage, ReportKind, SessionRecord, TranscriptItem } from "../types.ts";
+import type { InterruptedState, Orchestrator, OrchestratorChange, QueuedMessage, ReportKind, SessionRecord, TranscriptItem } from "../types.ts";
 import type { SessionHost, StartOptions, WorkerEvent, WorkerHandle } from "./host.ts";
 import type { Inbox, InboxEntry } from "./inbox.ts";
 import type { PrObserverTarget } from "./pr-observer.ts";
-import { workerPrompt } from "./prompts.ts";
+import { continuationMessage, interruptionCause, workerPrompt } from "./prompts.ts";
 import { type Registry, validateName } from "./registry.ts";
 import { Transcript, truncate } from "./transcript.ts";
 import * as wt from "./worktree.ts";
@@ -38,8 +38,23 @@ export interface ManagerDeps {
 	workerTools: (id: string) => StartOptions["tools"];
 	/** Orchestrator's current model as "provider/id". */
 	defaultModel: () => string | undefined;
+	/** Workers restored at the same time by autoRestore (default 2). */
+	restoreConcurrency?: number;
+	/** Pause after a worker is restored with work to continue, before its slot takes the next one (default 1000 ms). */
+	restoreStaggerMs?: number;
 	/** Publishing default for new workers: GitHub origin + authenticated gh. Default false. */
 	publishDefault?: () => Promise<boolean>;
+}
+
+/** Outcome of one automatic restore pass. */
+export interface AutoRestoreSummary {
+	/** "reload" | "restart" | "session switch" */
+	cause: string;
+	continuing: string[];
+	idle: string[];
+	failed: Array<{ id: string; error: string }>;
+	/** One line for the human and the orchestrator inbox. */
+	text: string;
 }
 
 /** Who started a worker turn. "system" = the PR feedback loop (its idle notes do not wake the orchestrator). */
@@ -68,6 +83,12 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	active = false;
 	private workers = new Map<string, Live>();
 	private listeners = new Set<(e: OrchestratorChange) => void>();
+	/** Workers whose (auto or manual) restore is in progress. */
+	private restoringIds = new Set<string>();
+	private restoring: Promise<AutoRestoreSummary | undefined> | undefined;
+	/** shutdown() started: no new restores; pending stagger pauses end now. */
+	private closing = false;
+	private wakeSleepers = new Set<() => void>();
 
 	private readonly d: ManagerDeps;
 
@@ -268,17 +289,40 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			worktreePreserved = reason !== undefined;
 			if (!worktreePreserved) await wt.removeWorktree(this.d.registry.repoRoot, r.worktreePath);
 		}
-		this.d.registry.update(id, { terminated: true, activity: "exited", index: 0, lastActivityAt: Date.now() });
+		this.d.registry.update(id, {
+			terminated: true,
+			activity: "exited",
+			index: 0,
+			lastActivityAt: Date.now(),
+			interrupted: undefined,
+			restoreError: undefined,
+		});
 		return { worktreePreserved, reason };
 	}
 
+	/**
+	 * Restore by hand (orch_restore): re-creates a missing worktree from the branch. A worker that
+	 * was interrupted mid-turn continues as it would after an automatic restore.
+	 */
 	async restore(id: string): Promise<SessionRecord> {
 		const r = this.mustGet(id);
 		if (this.workers.get(id)?.handle) throw new Error(`${id} is already running`);
+		if (this.restoringIds.has(id)) throw new Error(`${id} is already being restored`);
 		this.ensureOwner();
+		this.restoringIds.add(id);
+		try {
+			return await this.restoreByHand(r);
+		} finally {
+			this.restoringIds.delete(id);
+		}
+	}
+
+	private async restoreByHand(r: SessionRecord): Promise<SessionRecord> {
+		const id = r.id;
 		await this.d.host.checkModel?.(r.model);
 		const reg = this.d.registry;
-		const before = { terminated: r.terminated, activity: r.activity, index: r.index, sessionFile: r.sessionFile };
+		const interrupted = r.interrupted;
+		const before = { terminated: r.terminated, activity: r.activity, index: r.index, sessionFile: r.sessionFile, interrupted, restoreError: r.restoreError };
 		if (!wt.worktreeExists(r.worktreePath)) {
 			if (!(await wt.branchExists(reg.repoRoot, r.branch))) throw new Error(`branch ${r.branch} no longer exists; cannot restore ${id}`);
 			await wt.createWorktree(reg.repoRoot, r.worktreePath, r.branch);
@@ -289,6 +333,8 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			activity: "starting",
 			index: r.terminated || !r.index ? reg.nextIndex() : r.index,
 			lastActivityAt: Date.now(),
+			interrupted: undefined,
+			restoreError: undefined,
 			...(resume ? {} : { sessionFile: undefined }),
 		});
 		try {
@@ -297,8 +343,40 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			reg.update(id, { ...before, activity: before.terminated ? "exited" : before.activity, index: before.terminated ? 0 : before.index });
 			throw err;
 		}
-		if (!resume) this.deliver(id, r.prompt, "orchestrator", { text: r.prompt, from: "orchestrator", fromId: this.orchestratorId, at: Date.now() });
+		if (interrupted?.midTurn) this.continueWork(id, interrupted, resume);
+		else if (!resume) this.deliver(id, r.prompt, "orchestrator", this.fromOrchestrator(r.prompt));
 		return reg.get(id)!;
+	}
+
+	/**
+	 * Bring back, without being asked, every worker a host shutdown interrupted (see InterruptedState).
+	 * Only in the process that owns the repo and only when the autoRestore setting is on. Each
+	 * interruption gets one attempt: the marker is removed before the attempt. A failure puts it
+	 * back together with restoreError, which keeps it out of later passes (reported once) while
+	 * orch_restore can still continue the work. Workers killed during the pass are skipped. Worktrees
+	 * are never created or removed here. Concurrent calls share one pass.
+	 */
+	autoRestore(): Promise<AutoRestoreSummary | undefined> {
+		if (this.restoring) return this.restoring;
+		const reg = this.d.registry;
+		if (this.closing || !reg.settings.autoRestore || !reg.isOwner()) return Promise.resolve(undefined);
+		const jobs = reg
+			.live()
+			.filter((r) => r.interrupted && !r.restoreError && !this.workers.get(r.id)?.handle && !this.restoringIds.has(r.id))
+			.map((r) => ({ id: r.id, intr: r.interrupted as InterruptedState }));
+		if (!jobs.length) return Promise.resolve(undefined);
+		for (const j of jobs) this.restoringIds.add(j.id);
+		const run = this.runRestores(jobs).finally(() => {
+			this.restoring = undefined;
+		});
+		this.restoring = run;
+		return run;
+	}
+
+	/** Change the autoRestore setting (persisted with the registry). */
+	setAutoRestore(on: boolean): void {
+		this.ensureOwner();
+		this.d.registry.setSettings({ autoRestore: on });
 	}
 
 	rename(id: string, name: string): SessionRecord {
@@ -346,10 +424,41 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		this.d.inbox.onSettled();
 	}
 
-	/** Abort and dispose every worker; never removes worktrees. */
-	async shutdown(): Promise<void> {
+	/**
+	 * The host pi session is going away (reason = pi's session_shutdown reason): mark every running
+	 * worker interrupted, with whether it was mid-turn and what was queued for it, then abort and
+	 * dispose it. Written to disk before anything is disposed. Never removes worktrees.
+	 */
+	async shutdown(reason = "quit"): Promise<void> {
+		this.closing = true;
+		for (const wake of this.wakeSleepers) wake();
+		await this.restoring?.catch(() => {});
+		const reg = this.d.registry;
+		const at = Date.now();
+		for (const [id, live] of this.workers) {
+			const h = live.handle;
+			const r = this.get(id);
+			if (!h || !r || r.terminated) continue;
+			const busy = h.isBusy();
+			let queued: InterruptedState["queued"] = [];
+			try {
+				// taken out (with who sent each) so nothing queued runs after the abort below
+				queued = this.takeQueuedWire(id);
+			} catch {}
+			const prev = r.interrupted; // set when a restore was cut short by this shutdown
+			reg.update(id, {
+				interrupted: {
+					at,
+					reason,
+					midTurn: busy || queued.length > 0 || !!prev?.midTurn,
+					queued: [...(prev?.queued ?? []), ...queued],
+					waitingInput: r.activity === "waiting_input" || !!prev?.waitingInput,
+				},
+			});
+		}
+		reg.flush();
 		await Promise.all([...this.workers.keys()].map((id) => this.stopSession(id)));
-		this.d.registry.flush();
+		reg.flush();
 	}
 
 	// ---- PR feedback loop (PrObserverTarget) ----------------------------------------------------
@@ -386,6 +495,129 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	}
 
 	// ---- internals ----------------------------------------------------------------------------
+
+	private async runRestores(jobs: Array<{ id: string; intr: InterruptedState }>): Promise<AutoRestoreSummary | undefined> {
+		const reg = this.d.registry;
+		const latest = jobs.reduce((a, b) => (b.intr.at > a.intr.at ? b : a));
+		const summary: AutoRestoreSummary = { cause: interruptionCause(latest.intr.reason), continuing: [], idle: [], failed: [], text: "" };
+		const stagger = this.d.restoreStaggerMs ?? 1000;
+		let next = 0;
+		const lane = async () => {
+			while (next < jobs.length) {
+				const { id, intr } = jobs[next++];
+				try {
+					if (this.get(id)?.terminated) continue; // killed while waiting for a lane
+					if (this.closing) continue; // not attempted: its marker stays for the next start
+					reg.update(id, { interrupted: undefined }); // one attempt per interruption, persisted first
+					const outcome = await this.restoreInterrupted(id, intr);
+					if (outcome === "killed") continue;
+					summary[outcome].push(id);
+					if (outcome === "continuing" && stagger > 0) await this.pause(stagger);
+				} catch (err) {
+					const error = (err as Error).message;
+					const r = this.get(id);
+					if (!r || r.terminated) continue; // killed meanwhile: not a failure
+					// keep what the interruption knew, so orch_restore continues the work; restoreError
+					// keeps it out of later automatic passes
+					reg.update(id, { activity: "exited", interrupted: intr, restoreError: error, lastActivityAt: Date.now() });
+					summary.failed.push({ id, error });
+				} finally {
+					this.restoringIds.delete(id);
+				}
+			}
+		};
+		const lanes = Math.max(1, Math.min(this.d.restoreConcurrency ?? 2, jobs.length));
+		await Promise.all(Array.from({ length: lanes }, lane));
+
+		const restored = summary.continuing.length + summary.idle.length;
+		if (!restored && !summary.failed.length) return undefined;
+		if (this.closing) return undefined; // this session is going away: its restores are re-marked by the shutdown
+		const parts: string[] = [];
+		if (restored) {
+			const how = [summary.continuing.length && `${summary.continuing.length} continuing`, summary.idle.length && `${summary.idle.length} idle`]
+				.filter(Boolean)
+				.join(", ");
+			parts.push(`restored ${restored} worker${restored === 1 ? "" : "s"} after ${summary.cause} (${how})`);
+		}
+		if (summary.failed.length)
+			parts.push(`failed to restore ${summary.failed.map((f) => `${f.id} (${f.error})`).join(", ")}; it stays exited, orch_restore retries`);
+		summary.text = parts.join("; ");
+		// one entry for the whole pass; it only starts an orchestrator turn when something needs a decision
+		this.d.inbox.add({ kind: "notice", from: this.orchestratorId, name: "orchestrator", text: summary.text, trigger: summary.failed.length > 0 });
+		return summary;
+	}
+
+	/** Restore one interrupted worker in place (native resume, else the saved prompt) and continue its work. */
+	private async restoreInterrupted(id: string, intr: InterruptedState): Promise<"continuing" | "idle" | "killed"> {
+		const r = this.mustGet(id);
+		const reg = this.d.registry;
+		await this.d.host.checkModel?.(r.model);
+		if (r.terminated) return "killed";
+		if (!wt.worktreeExists(r.worktreePath)) throw new Error(`worktree ${r.worktreePath} is missing`);
+		const resume = !!r.sessionFile && existsSync(r.sessionFile);
+		reg.update(id, { activity: "starting", lastActivityAt: Date.now(), restoreError: undefined, ...(resume ? {} : { sessionFile: undefined }) });
+		await this.startSession(id);
+		if (this.get(id)?.terminated) {
+			// killed while its session was starting: the kill found no session to stop, so stop it here
+			await this.stopSession(id);
+			reg.update(id, { activity: "exited" });
+			return "killed";
+		}
+		const live = this.workers.get(id);
+		live?.transcript.push({ role: "system", text: `restored after a ${interruptionCause(intr.reason)} of the host`, at: Date.now() });
+		this.emit({ type: "transcript", id });
+		if (this.closing) {
+			// shut down while starting: the shutdown marks it again; keep what this interruption knew
+			reg.update(id, { interrupted: intr });
+			return "idle";
+		}
+		if (!intr.midTurn) {
+			if (intr.waitingInput) reg.setActivity(id, "waiting_input"); // it had asked for input: still does
+			return "idle";
+		}
+		this.continueWork(id, intr, resume);
+		return "continuing";
+	}
+
+	/** After a restore: one continuation message (or the saved task when the session is gone), then what was queued. */
+	private continueWork(id: string, intr: InterruptedState, resumed: boolean): void {
+		const r = this.mustGet(id);
+		const first = resumed ? continuationMessage(intr.reason) : r.prompt;
+		this.deliver(id, first, "orchestrator", this.fromOrchestrator(first));
+		// re-queued in order, keeping who sent each one (the session view shows them as before)
+		// a PR-loop nudge goes back as "system": it was already counted against the CI budget when the
+		// observer first handed it over, and its idle note must not wake the orchestrator
+		for (const q of intr.queued) {
+			const { wire, ...msg } = q;
+			const source: TurnSource = msg.from === "user" ? "user" : msg.from === "worker" ? "peer" : wire.startsWith(SYSTEM_FRAME) ? "system" : "orchestrator";
+			this.deliver(id, wire, source, msg);
+		}
+	}
+
+	private fromOrchestrator(text: string): QueuedMessage {
+		return { text, from: "orchestrator", fromId: this.orchestratorId, at: Date.now() };
+	}
+
+	/** takeQueued, also returning each message as the worker received it (framed), for re-delivery. */
+	private takeQueuedWire(id: string): InterruptedState["queued"] {
+		const live = this.workers.get(id);
+		const wires = new Map((live?.queued ?? []).map((s) => [s.msg, s.wire]));
+		return this.takeQueued(id).map((msg) => ({ ...msg, wire: wires.get(msg) ?? msg.text }));
+	}
+
+	/** Sleep that shutdown() cuts short. */
+	private pause(ms: number): Promise<void> {
+		return new Promise((res) => {
+			const done = () => {
+				clearTimeout(t);
+				this.wakeSleepers.delete(done);
+				res();
+			};
+			const t = setTimeout(done, ms);
+			t.unref?.();
+			this.wakeSleepers.add(done);
+		});
+	}
 
 	private emit(e: OrchestratorChange): void {
 		for (const l of this.listeners) l(e);
@@ -433,6 +665,8 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			);
 			live.handle = handle;
 			for (const e of handle.history) live.transcript.apply(e, r.lastActivityAt);
+			// close tool calls the reopened session never got a result for (an interrupted turn)
+			if (handle.history.length) live.transcript.apply({ type: "settled", aborted: false }, r.lastActivityAt);
 			reg.update(id, { activity: "idle", sessionFile: handle.sessionFile, lastActivityAt: Date.now() });
 		} catch (err) {
 			live.transcript.apply({ type: "error", message: `failed to start: ${(err as Error).message}` });

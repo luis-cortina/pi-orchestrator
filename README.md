@@ -34,6 +34,7 @@ Pull-request tracking needs the [GitHub CLI](https://cli.github.com) (`gh`) on `
 | `/orchestrator spawn "<name>" <prompt>` | spawn a worker yourself |
 | `/orchestrator send <id> <message>` | type to a worker (delivered unframed, like the session view) |
 | `/orchestrator kill <id>` / `restore <id>` / `rename <id> <name>` / `cleanup [--dry-run]` | |
+| `/orchestrator config [autoRestore on\|off]` | show or change settings (persisted in `registry.json` for the repo) |
 | `/agent <slot\|id>` | open a worker's session view |
 
 While the mode is on:
@@ -43,8 +44,34 @@ While the mode is on:
 - a dashboard of worker boxes shows under the editor and the footer shows `orchestrator · N workers`;
 - worker reports and messages arrive in the main session as an "orchestrator inbox" message.
 
-The mode is per pi session and survives `/reload` and `pi -c`. Workers that were running when pi exited
-come back as `exited` and can be restored.
+The mode is per pi session and survives `/reload` and `pi -c`.
+
+### Reload and restart
+
+Workers run inside the pi process, so `/reload`, quitting pi, and switching sessions (`/new`, `/resume`,
+`/fork`) stop them. Before they are disposed, each running worker is marked *interrupted* in
+`registry.json`, with whether it was mid-turn (running a turn or holding queued messages) and the
+messages that were queued for it. When the mode comes back on (by itself after `/reload`, `pi -c` or
+resuming the session, or by `/orchestrator on`), every interrupted worker is restored automatically:
+
+- its own session file is reopened in its worktree (native resume), so it keeps its id, dashboard
+  slot, name, branch and transcript; if the session file is gone it starts again from its saved task;
+- a worker that was mid-turn gets one message, ``[from orchestrator system] Your session was interrupted
+  by a reload of the host. Continue the task from where you stopped; check `git status` first.``, then
+  the messages that were queued for it, in order;
+- a worker that was idle comes back idle, with no message and no model call;
+- one notice says what happened, e.g. `restored 3 workers after reload (2 continuing, 1 idle)`, as a
+  notification and as an `[orchestrator-system]` line in the orchestrator's inbox (it rides along with
+  the next orchestrator turn; it starts one only when a restore failed).
+
+Each interruption gets one attempt. A worker that fails to restore (unknown model, missing worktree,
+start error) stays `exited` with `restoreError` set, is reported once and is not retried; `orch_restore`
+retries it by hand. Workers that were killed, or that were not running at shutdown, are never brought
+back. At most two workers are restored at a time. Auto-restore never creates or removes worktrees, and
+only the process that owns the repository restores anything. If pi died without shutting down
+(killed, crashed), the next owner treats the workers it left running as interrupted too.
+`/orchestrator config autoRestore off` turns this off (the markers are kept; `orch_restore` continues an
+interrupted worker the same way).
 
 Only one pi process can be the orchestrator of a repository. Turning the mode on, or any command that
 changes workers (spawn, send, kill, restore, rename, cleanup), claims the repository and fails with
@@ -61,7 +88,7 @@ claim is kept while this process still runs workers, even after `/orchestrator o
 | `orch_get {id}` | record (with its PR), recent transcript, `git status` of the worktree |
 | `orch_send {id, message}` | `[from <id>] message`; starts a turn if idle, queued as a follow-up if busy (shown in the worker's session view until delivered); refused for exited/terminated workers |
 | `orch_kill {id}` | abort + dispose, remove the worktree if clean (a dirty one is kept), never delete the branch |
-| `orch_restore {id}` | re-attach the worktree, resume the saved session file (or restart the saved task) |
+| `orch_restore {id}` | re-attach the worktree, resume the saved session file (or restart the saved task); an interrupted mid-turn worker also gets the continuation message and its queued messages |
 | `orch_rename {id, name}` | change the display name |
 | `orch_cleanup {dryRun?}` | remove worktrees of terminated workers, skipping dirty ones |
 
@@ -167,6 +194,11 @@ failing, conflicting and passing and checks that the orchestrator receives the P
 and the worker receives the CI and merge-conflict messages, each once. Finally it checks worktree, branch,
 commit and registry, kills the worker, and checks that the worktree is gone and the branch kept. Model: `SMOKE_MODEL` (default `openai-codex/gpt-6-luna`; any cheap tool-capable model works).
 
+`test/smoke/restore.ts` (`npm run smoke:restore` alone) reloads the extension runtime while a worker is
+mid-turn and checks it comes back without any command, gets the continuation message and reports done;
+then it quits pi, starts it again with `-c`, and checks the now idle worker comes back idle without a
+model call.
+
 Layout: `src/types.ts` is the contract between core and UI; `src/core/` is UI-free (registry, worktree,
 host, manager, inbox, prompts, tools, transcript); `src/ui/` is the dashboard, session view and keys.
 
@@ -176,11 +208,14 @@ host, manager, inbox, prompts, tools, transcript); `src/ui/` is the dashboard, s
   (spawn with the context, or `orch_send` it to an existing worker).
 - **Orchestrator bash.** Read-only bash is not separable in pi, so the orchestrator loses `bash` while
   the mode is on (it keeps `read/grep/find/ls`; `orch_get` shows a worker's `git status`).
-- **Mode persistence.** The mode is stored as a session entry. pi writes a session file only after the
-  first assistant reply, so a mode switched on in a session that never had a turn is not remembered
-  across a pi restart (it is across `/reload`).
-- **Shutdown and /reload.** As specified, `session_shutdown` disposes every worker, so `/reload` also
-  stops running workers; they show as `exited` and come back with `orch_restore` (native resume).
+- **Mode persistence.** The mode is stored as a session entry. pi 1.7.0 writes a session file only once
+  it holds a user or assistant message, so a mode switched on in a session that never had a turn is
+  not remembered across a pi restart (it is across `/reload`): there is no session to continue. Type
+  `/orchestrator on` again; interrupted workers then come back as described above.
+- **Shutdown and /reload.** `session_shutdown` still disposes every worker (they are in-process
+  sessions), and pi refuses `/reload` while the orchestrator itself is streaming. Workers come back
+  through auto-restore (see *Reload and restart*). A tool call cut off by the shutdown is not resumed
+  as such; the worker is told to check `git status` and carry on.
 - **Synthetic idle reports** wake the orchestrator only when the orchestrator (or a peer) gave the
   worker its last work. After a turn the human drove from the session view, the idle note waits for the
   orchestrator's next turn instead of starting one.
