@@ -131,6 +131,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 				target: mgr,
 				gh,
 				intervalMs: Number(process.env.PI_ORCHESTRATOR_PR_POLL_MS) || POLL_MS,
+				behindBaseCompare: process.env.PI_ORCHESTRATOR_BEHIND_BASE === "compare",
 				notice: (text, level) => {
 					if (ctxRef?.hasUI) ctxRef.ui.notify(text, level);
 					else console.error(text);

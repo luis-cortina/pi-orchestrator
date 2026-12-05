@@ -42,16 +42,23 @@ interface Setup extends Harness {
 	poll(): Promise<void>;
 }
 
-async function setup(h?: Harness): Promise<Setup> {
+async function setup(h?: Harness, opts: { behindBaseCompare?: boolean; publish?: boolean } = {}): Promise<Setup> {
 	h ??= await harness();
 	const gh = new FakeGh();
 	const clock = new ManualClock();
 	const notices: string[] = [];
-	const obs = new PrObserver({ target: h.m, gh, notice: (t) => notices.push(t), schedule: clock.schedule, now: () => 1000 });
+	const obs = new PrObserver({
+		target: h.m,
+		gh,
+		notice: (t) => notices.push(t),
+		schedule: clock.schedule,
+		now: () => 1000,
+		behindBaseCompare: opts.behindBaseCompare,
+	});
 	h.m.setActive(true);
 	let id = h.m.list()[0]?.id;
 	if (!id) {
-		id = (await h.m.spawn({ name: "feat", prompt: "task" })).id;
+		id = (await h.m.spawn({ name: "feat", prompt: "task", publish: opts.publish ?? true })).id;
 		h.host.h(id).finish();
 	}
 	h.delivered.length = 0; // the spawn turn's idle note is not under test
@@ -136,14 +143,20 @@ test("CliGhClient: gh arguments, exact head-branch match, log tail by job, error
 		calls.push(args);
 		return reply(args);
 	});
-	reply = () => JSON.stringify([ghPr(), ghPr({ number: 8, headRefName: "other" })]);
+	reply = () =>
+		JSON.stringify([
+			ghPr(),
+			ghPr({ number: 8, headRefName: "other" }),
+			ghPr({ number: 9, isCrossRepository: true }), // a fork's PR with the same head branch name
+			ghPr({ number: 10, isCrossRepository: undefined }), // unknown origin: not trusted either
+		]);
 	const prs = await gh.prsForBranch("/r", BRANCH);
 	assert.deepEqual(
 		prs.map((p) => p.number),
 		[7],
 	);
 	assert.deepEqual(calls[0].slice(0, 7), ["pr", "list", "--head", BRANCH, "--state", "all", "--limit"]);
-	assert.match(calls[0].join(" "), /--json number,url,title,state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup/);
+	assert.match(calls[0].join(" "), /--json number,url,title,state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,updatedAt,isCrossRepository/);
 
 	reply = () => "a\tb\tone\na\tb\ttwo\n";
 	assert.equal(await gh.failedLogTail("/r", { name: "build", status: "failed", url: "https://github.com/o/r/actions/runs/1/job/2" }, 20), "one\ntwo");
@@ -313,7 +326,7 @@ test("CI repair budget: 5 nudges per PR, then one [stuck] report to the orchestr
 });
 
 test("hold: no CI or behind-base nudge while waiting on input or exited; the conflict nudge still reaches a waiting worker", async () => {
-	const s = await setup();
+	const s = await setup(undefined, { behindBaseCompare: true });
 	try {
 		s.push();
 		await s.worker().tool("orch_report", { kind: "needs_input", note: "which DB?" });
@@ -377,8 +390,8 @@ test("merge conflict: AO's message once, unknown does not re-arm, mergeable does
 	}
 });
 
-test("behind base: one message per base-branch head; comparison cached; not while conflicting", async () => {
-	const s = await setup();
+test("behind base (compare opted in): one message per base-branch head; comparison cached; not while conflicting", async () => {
+	const s = await setup(undefined, { behindBaseCompare: true });
 	try {
 		s.push();
 		s.gh.prs[BRANCH] = [ghPr()];
@@ -587,5 +600,172 @@ test("publish: worker prompt pushes and opens a PR; default from publishDefault;
 		assert.match(h2.host.starts.at(-1)!.appendSystemPrompt, /gh pr create/);
 	} finally {
 		h2.cleanup();
+	}
+});
+
+// ---- review follow-ups ----------------------------------------------------------------------------
+
+test("failure mid-observe: a rate-limited log fetch keeps the notes sent (orchestrator told once) and backs off", async () => {
+	const s = await setup();
+	try {
+		s.push();
+		s.gh.prs[BRANCH] = [ghPr({ statusCheckRollup: [failing("build")] })];
+		s.gh.logError = new GhError("rate_limit", "API rate limit exceeded");
+		await assert.rejects(s.poll(), (e: GhError) => e.kind === "rate_limit");
+		await assert.rejects(s.poll(), (e: GhError) => e.kind === "rate_limit");
+		assert.equal(s.inbox().filter((t) => /opened:/.test(t)).length, 1, "the PR-seen note is not repeated on retries");
+		assert.equal(s.m.get(s.id)?.pr?.number, 7, "PR state saved despite the failure");
+		assert.equal(nudges(s).length, 0);
+		s.gh.logError = undefined;
+		await s.poll();
+		assert.equal(nudges(s).length, 1, "the CI nudge goes out once the log fetch works");
+		assert.equal(s.inbox().length, 1);
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("worker killed during the log fetch: nothing delivered, not a gh error, other workers still served, retried later", async () => {
+	const s = await setup();
+	try {
+		const b = await s.m.spawn({ name: "b", prompt: "t", branch: "feature/b", publish: true });
+		s.host.h(b.id).finish();
+		s.push();
+		sh(s.repo, "git update-ref refs/remotes/origin/feature/b HEAD");
+		s.gh.prs[BRANCH] = [ghPr({ statusCheckRollup: [failing("build")] })];
+		s.gh.prs["feature/b"] = [ghPr({ number: 8, url: "https://github.com/o/r/pull/8", headRefName: "feature/b", mergeable: "CONFLICTING" })];
+		s.gh.onLog = async () => {
+			s.gh.onLog = undefined;
+			await s.m.shutdown(); // every worker exits while the log is being fetched
+			await s.m.restore(b.id);
+			s.host.h(b.id).finish();
+		};
+		await s.poll(); // must not throw
+		assert.equal(nudges(s).length, 0);
+		assert.equal(s.m.get(s.id)?.prFeedback?.ciNudges, undefined, "not recorded as sent");
+		assert.ok(s.host.h(b.id).sent.some((t) => /merge conflicts on PR #8/.test(t)), "the next worker is still served");
+		s.obs.start();
+		await s.clock.next(s.obs);
+		assert.equal(s.clock.pending()[0].ms, POLL_MS, "no back-off for a delivery failure");
+		s.obs.stop();
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("publish off: PR feedback goes to the orchestrator, never to the worker", async () => {
+	const s = await setup(undefined, { publish: false });
+	try {
+		s.push();
+		s.gh.prs[BRANCH] = [ghPr({ statusCheckRollup: [failing("build")], mergeable: "CONFLICTING" })];
+		await s.poll();
+		await s.poll();
+		assert.equal(nudges(s).length, 0);
+		const fwd = s.inbox().join("\n");
+		assert.match(fwd, /my-project-1 has publish off, so this PR feedback was not sent to it:\nCI is failing on PR #7/);
+		assert.match(fwd, /has publish off, so this PR feedback was not sent to it:\nThere are merge conflicts on PR #7/);
+		assert.equal((fwd.match(/has publish off/g) ?? []).length, 2, "deduped like worker nudges");
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("merged or closed PRs are not polled again unless new commits are pushed to the branch", async () => {
+	const s = await setup();
+	try {
+		s.push();
+		s.gh.prs[BRANCH] = [ghPr({ state: "MERGED", headRefOid: sh(s.repo, "git rev-parse HEAD") })];
+		await s.poll();
+		assert.equal(s.m.get(s.id)?.pr?.state, "merged");
+		await s.poll();
+		await s.poll();
+		assert.equal(s.gh.count("prs"), 1);
+		sh(s.repo, `git commit -q --allow-empty -m more && git update-ref refs/remotes/origin/${BRANCH} HEAD`);
+		s.gh.prs[BRANCH] = [ghPr({ number: 11, url: "https://github.com/o/r/pull/11", headRefOid: sh(s.repo, "git rev-parse HEAD") })];
+		await s.poll();
+		assert.equal(s.gh.count("prs"), 2);
+		assert.equal(s.m.get(s.id)?.pr?.number, 11, "a new PR on the same branch is picked up");
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("CI budget resets when CI goes green on a head", async () => {
+	const s = await setup();
+	try {
+		s.push();
+		const fail = async (i: number) => {
+			s.gh.prs[BRANCH] = [ghPr({ headRefOid: `f${i}`, statusCheckRollup: [failing("build", i, i)] })];
+			await s.poll();
+			if (s.worker().busy) s.worker().finish();
+		};
+		for (let i = 0; i < CI_NUDGE_BUDGET; i++) await fail(i);
+		assert.equal(s.m.get(s.id)?.prFeedback?.ciNudges, CI_NUDGE_BUDGET);
+		s.gh.prs[BRANCH] = [ghPr({ headRefOid: "green", statusCheckRollup: [passing()] })];
+		await s.poll();
+		assert.equal(s.m.get(s.id)?.prFeedback?.ciNudges, undefined);
+		await fail(100);
+		assert.equal(nudges(s).length, CI_NUDGE_BUDGET + 1, "nudging resumes after green");
+		assert.equal(s.inbox().filter((t) => t.includes("[stuck]")).length, 0);
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("behind base without the compare opt-in: only GitHub's BEHIND state counts, and no compare calls", async () => {
+	const s = await setup();
+	try {
+		s.push();
+		s.gh.prs[BRANCH] = [ghPr()];
+		s.gh.behind["bbbbbbb2222..aaaaaaa1111"] = 5;
+		await s.poll();
+		assert.equal(s.gh.count("behind"), 0);
+		assert.equal(nudges(s).length, 0);
+		assert.equal(s.m.get(s.id)?.pr?.behindBase, false);
+		s.gh.prs[BRANCH] = [ghPr({ mergeStateStatus: "BEHIND" })];
+		await s.poll();
+		assert.equal(nudges(s).length, 1);
+		assert.match(nudges(s)[0], /is behind its base branch main/);
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("turn source: a queued system nudge does not replace a peer's or the human's turn", async () => {
+	const s = await setup();
+	try {
+		s.push();
+		const peer = await s.m.spawn({ name: "peer", prompt: "t", publish: true });
+		s.host.h(peer.id).finish();
+		await s.m.send(peer.id, s.id, "please look at X"); // a peer starts the worker's turn
+		s.gh.prs[BRANCH] = [ghPr({ mergeable: "CONFLICTING" })];
+		await s.poll(); // queued behind it
+		assert.equal(s.worker().followUps.length, 1);
+		s.delivered.length = 0;
+		s.worker().finish("done with X");
+		assert.equal(s.delivered.length, 1, "the peer-started turn still produces a waking idle note");
+		assert.match(s.delivered[0].text, /\[idle\] my-project-1/);
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("PR base: origin/<x>, local or origin branches, else the default branch (sha, tag, other remote)", async () => {
+	const { prBaseFor } = await import("../src/core/worktree.ts");
+	const h = await harness();
+	try {
+		const r = h.repo;
+		sh(r, "git branch develop && git tag v1 && git update-ref refs/remotes/upstream/main HEAD");
+		assert.equal(await prBaseFor(r, "develop"), "develop");
+		assert.equal(await prBaseFor(r, "origin/release"), "release");
+		assert.equal(await prBaseFor(r, sh(r, "git rev-parse HEAD")), "main");
+		assert.equal(await prBaseFor(r, "v1"), "main");
+		assert.equal(await prBaseFor(r, "upstream/main"), "main");
+		assert.equal(await prBaseFor(r, "HEAD"), "main");
+		const w = await h.m.spawn({ name: "a", prompt: "t", base: "v1", publish: true });
+		assert.equal(w.base, "main");
+		assert.match(h.host.starts[0].appendSystemPrompt, /gh pr create --base main/);
+	} finally {
+		h.cleanup();
 	}
 });

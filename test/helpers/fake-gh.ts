@@ -11,6 +11,10 @@ export class FakeGh implements GhClient {
 	/** Thrown by every data call while set. */
 	error: GhError | undefined;
 	calls: string[] = [];
+	/** Runs inside failedLogTail (e.g. to kill the worker mid-fetch). */
+	onLog: (() => void | Promise<void>) | undefined;
+	/** Thrown by failedLogTail only. */
+	logError: GhError | undefined;
 
 	async check(): Promise<void> {
 		this.calls.push("check");
@@ -23,7 +27,9 @@ export class FakeGh implements GhClient {
 	}
 	async failedLogTail(_cwd: string, check: FailedCheck): Promise<string | undefined> {
 		this.calls.push(`log ${check.name}`);
+		await this.onLog?.();
 		if (this.error) throw this.error;
+		if (this.logError) throw this.logError;
 		return this.logs[check.name];
 	}
 	async behindBy(_cwd: string, base: string, head: string): Promise<number | undefined> {
@@ -61,6 +67,7 @@ export function ghPr(over: Partial<GhPr> = {}): GhPr {
 		mergeStateStatus: "CLEAN",
 		reviewDecision: "",
 		statusCheckRollup: [pending()],
+		isCrossRepository: false,
 		...over,
 	};
 }

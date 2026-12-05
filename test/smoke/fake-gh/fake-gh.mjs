@@ -63,6 +63,7 @@ function prJson(s) {
 		reviewDecision: "",
 		statusCheckRollup: checks(s.ci),
 		updatedAt: new Date().toISOString(),
+		isCrossRepository: false,
 	};
 }
 

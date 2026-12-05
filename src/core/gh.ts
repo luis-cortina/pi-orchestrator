@@ -39,10 +39,12 @@ export interface GhPr {
 	reviewDecision?: string;
 	statusCheckRollup?: GhCheck[];
 	updatedAt?: string;
+	/** The head branch lives in a fork. */
+	isCrossRepository?: boolean;
 }
 
 export const PR_FIELDS =
-	"number,url,title,state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,updatedAt";
+	"number,url,title,state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,updatedAt,isCrossRepository";
 
 export type GhErrorKind = "missing" | "auth" | "rate_limit" | "no_repo" | "other";
 
@@ -267,8 +269,10 @@ export class CliGhClient implements GhClient {
 	async prsForBranch(cwd: string, branch: string): Promise<GhPr[]> {
 		const out = await this.run(cwd, ["pr", "list", "--head", branch, "--state", "all", "--limit", "10", "--json", PR_FIELDS]);
 		const prs = JSON.parse(out || "[]") as GhPr[];
-		// `--head` matches the branch name in any fork; keep exact matches
-		return prs.filter((p) => !p.headRefName || p.headRefName === branch);
+		// `--head` matches the branch name in any fork. Only a PR from this repository's own branch is the
+		// worker's: a fork can open a PR with the same (predictable) head name, and its title and CI logs
+		// must never reach the worker as orchestrator feedback.
+		return prs.filter((p) => p.isCrossRepository === false && p.headRefName === branch);
 	}
 
 	async failedLogTail(cwd: string, check: FailedCheck, lines: number): Promise<string | undefined> {

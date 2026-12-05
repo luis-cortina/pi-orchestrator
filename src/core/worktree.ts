@@ -75,9 +75,25 @@ export async function deleteBranch(root: string, branch: string): Promise<void> 
 	await git(root, ["branch", "-D", "--", branch]);
 }
 
-/** Has `branch` been pushed to origin (per the remote-tracking ref a push updates)? */
-export async function remoteBranchExists(root: string, branch: string): Promise<boolean> {
-	return (await tryGit(root, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`])) !== undefined;
+/** Sha of origin/<branch> per the remote-tracking ref a push updates, or undefined when not pushed. */
+export async function remoteBranchSha(root: string, branch: string): Promise<string | undefined> {
+	return (await tryGit(root, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}^{commit}`])) || undefined;
+}
+
+/**
+ * The branch a PR should target for a worker started from `startPoint`: origin/<x> → x; a local branch
+ * or one origin has → that name; anything else (a sha, a tag, another remote's branch, HEAD) → the
+ * repository's default branch (origin HEAD, else the main checkout's branch), or undefined if unknown.
+ */
+export async function prBaseFor(root: string, startPoint: string): Promise<string | undefined> {
+	if (startPoint.startsWith("origin/") && startPoint !== "origin/HEAD") return startPoint.slice("origin/".length);
+	if (startPoint !== "HEAD") {
+		if (await tryGit(root, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${startPoint}`])) return startPoint;
+		if (await branchExists(root, startPoint)) return startPoint;
+	}
+	const def = await defaultBase(root);
+	if (def === "HEAD") return undefined;
+	return def.startsWith("origin/") ? def.slice("origin/".length) : def;
 }
 
 /** Does origin point at GitHub? */

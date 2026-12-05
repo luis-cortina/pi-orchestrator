@@ -11,7 +11,12 @@
  * - CI failing on the current head: send the worker AO's CI message (deduped by check name + head +
  *   status + log tail), at most CI_NUDGE_BUDGET times per PR, then a [stuck] report to the orchestrator;
  * - conflicting: AO's merge-conflict message, once, re-armed when the PR is mergeable again;
- * - behind base (and not conflicting): one "update your branch" message per base-branch head.
+ * - behind base (GitHub's BEHIND merge state, or a compare when behindBaseCompare is on) and not
+ *   conflicting: one "update your branch" message per base-branch head.
+ *
+ * Feedback goes to the worker only when it publishes; for a worker with publish off it is reported to
+ * the orchestrator instead. A merged or closed PR is no longer polled unless new commits are pushed to
+ * the branch. Only same-repository PRs are considered (never a fork's PR with the same branch name).
  *
  * Nudges are held (not recorded, so they fire later) while the worker is exited, terminated, still
  * starting, or waiting on input; the conflict nudge, like AO's urgent nudge, still reaches a worker
@@ -40,7 +45,8 @@ export interface PrObserverTarget {
 	nudge(id: string, text: string): void;
 	notifyOrchestrator(entry: InboxEntry): void;
 	updatePr(id: string, patch: Pick<SessionRecord, "pr" | "prFeedback">): void;
-	hasRemoteBranch(branch: string): Promise<boolean>;
+	/** Sha of origin/<branch> per the local remote-tracking ref (a push from the worktree updates it). */
+	remoteBranchSha(branch: string): Promise<string | undefined>;
 }
 
 export interface PrObserverOptions {
@@ -50,6 +56,12 @@ export interface PrObserverOptions {
 	notice: (text: string, level: "info" | "warning") => void;
 	intervalMs?: number;
 	maxBackoffMs?: number;
+	/**
+	 * Opt-in: also compare base head vs PR head (`gh api .../compare`) to find PRs behind their base.
+	 * Off by default: then only GitHub's BEHIND merge state (branch protection requires up-to-date
+	 * branches) triggers the behind-base nudge.
+	 */
+	behindBaseCompare?: boolean;
 	now?: () => number;
 	/** Timer seam for tests; returns a cancel function. */
 	schedule?: (fn: () => void, ms: number) => () => void;
@@ -144,7 +156,7 @@ export class PrObserver {
 	private inflight: Promise<void> | undefined;
 
 	constructor(opts: PrObserverOptions) {
-		this.o = { intervalMs: POLL_MS, maxBackoffMs: MAX_BACKOFF_MS, ...opts };
+		this.o = { intervalMs: POLL_MS, maxBackoffMs: MAX_BACKOFF_MS, behindBaseCompare: false, ...opts };
 	}
 
 	get isRunning(): boolean {
@@ -226,81 +238,120 @@ export class PrObserver {
 		this.o.notice(`PR tracking disabled: ${reason}. Restart pi after fixing it.`, "warning");
 	}
 
-	/** One pass over the workers. Throws on gh errors (the caller backs off). */
+	/**
+	 * One pass over the workers. Throws on gh errors (the caller backs off); anything else (a delivery
+	 * that failed because the worker just exited, say) is contained to that worker.
+	 */
 	async poll(): Promise<void> {
 		const t = this.o.target;
 		if (!t.active || !t.isOwner()) return;
 		for (const r of t.prWorkers()) {
-			if (!r.pr && !(await t.hasRemoteBranch(r.branch))) continue;
+			const remoteSha = await t.remoteBranchSha(r.branch);
+			if (!r.pr && !remoteSha) continue;
+			// a merged or closed PR is done: poll again only if new commits were pushed to the branch
+			if (r.pr && r.pr.state !== "open" && (!remoteSha || remoteSha === r.pr.headSha)) continue;
 			const pr = pickPr(await this.o.gh.prsForBranch(t.repoRoot, r.branch));
-			if (pr) await this.observe(r, pr);
+			if (!pr) continue;
+			try {
+				await this.observe(r, pr);
+			} catch (err) {
+				if (err instanceof GhError) throw err;
+			}
 		}
 	}
 
 	private async observe(r: SessionRecord, gpr: GhPr): Promise<void> {
 		const t = this.o.target;
-		const gh = this.o.gh;
 		const now = this.o.now?.() ?? Date.now();
 		const isNew = r.prFeedback?.url !== gpr.url;
 		const fb: PrFeedbackState = isNew ? { url: gpr.url } : { ...r.prFeedback! };
-
-		// behind base: GitHub's BEHIND merge state, else a compare of base head vs PR head (cached per pair)
-		let behindBy: number | undefined;
-		if (prState(gpr) === "open" && mergeability(gpr) !== "conflicting" && gpr.baseRefOid && gpr.headRefOid) {
-			const key = `${gpr.baseRefOid}..${gpr.headRefOid}`;
-			if (fb.behindKey === key) behindBy = fb.behindBy;
-			else {
-				behindBy = await gh.behindBy(t.repoRoot, gpr.baseRefOid, gpr.headRefOid);
-				if (behindBy !== undefined) {
-					fb.behindKey = key;
-					fb.behindBy = behindBy;
+		let pr: PullRequestInfo | undefined;
+		// whatever happens below (a rate-limited log fetch, a failed delivery), keep what was already
+		// done: notes sent and nudges delivered must not be repeated on the next poll
+		try {
+			// behind base: GitHub's BEHIND merge state (repos that require up-to-date branches); with
+			// behindBaseCompare also a compare of base head vs PR head (cached per sha pair)
+			let behindBy: number | undefined;
+			if (this.o.behindBaseCompare && prState(gpr) === "open" && mergeability(gpr) !== "conflicting" && gpr.baseRefOid && gpr.headRefOid) {
+				const key = `${gpr.baseRefOid}..${gpr.headRefOid}`;
+				if (fb.behindKey === key) behindBy = fb.behindBy;
+				else {
+					behindBy = await this.o.gh.behindBy(t.repoRoot, gpr.baseRefOid, gpr.headRefOid);
+					if (behindBy !== undefined) {
+						fb.behindKey = key;
+						fb.behindBy = behindBy;
+					}
 				}
 			}
-		}
-		const pr = toPrInfo(gpr, behindBy, now);
-		const ident = prIdentity(pr, r.branch);
+			pr = toPrInfo(gpr, behindBy, now);
+			const ident = prIdentity(pr, r.branch);
 
-		// ---- tell the orchestrator --------------------------------------------------------------
-		const notes: string[] = [];
-		if (isNew) {
-			const facts = pr.state === "open" ? ` (CI ${pr.ci}, ${pr.mergeable}${pr.draft ? ", draft" : ""})` : ` (${pr.state})`;
-			notes.push(`${ident} opened: ${pr.url}${facts}`);
-		} else if (fb.notifiedState !== pr.state) {
-			if (pr.state === "merged") notes.push(`${ident} was merged: ${pr.url}`);
-			else if (pr.state === "closed") notes.push(`${ident} was closed without merging: ${pr.url}`);
-			else notes.push(`${ident} was reopened: ${pr.url}`);
-		}
-		fb.notifiedState = pr.state;
-		if (pr.state === "open" && pr.ci === "passing" && pr.headSha && fb.greenSha !== pr.headSha) {
-			notes.push(`CI is passing on ${ident} at ${pr.headSha.slice(0, 7)}: ${pr.url}`);
-			fb.greenSha = pr.headSha;
-		}
-		if (notes.length) t.notifyOrchestrator({ kind: "pr", from: r.id, name: r.name, text: notes.join("\n"), trigger: true });
+			// ---- tell the orchestrator ----------------------------------------------------------
+			const notes: string[] = [];
+			if (isNew) {
+				const facts = pr.state === "open" ? ` (CI ${pr.ci}, ${pr.mergeable}${pr.draft ? ", draft" : ""})` : ` (${pr.state})`;
+				notes.push(`${ident} opened: ${pr.url}${facts}`);
+			} else if (fb.notifiedState !== pr.state) {
+				if (pr.state === "merged") notes.push(`${ident} was merged: ${pr.url}`);
+				else if (pr.state === "closed") notes.push(`${ident} was closed without merging: ${pr.url}`);
+				else notes.push(`${ident} was reopened: ${pr.url}`);
+			}
+			fb.notifiedState = pr.state;
+			if (pr.state === "open" && pr.ci === "passing" && pr.headSha && fb.greenSha !== pr.headSha) {
+				notes.push(`CI is passing on ${ident} at ${pr.headSha.slice(0, 7)}: ${pr.url}`);
+				fb.greenSha = pr.headSha;
+				// green again: the repair budget starts over for the next failure
+				fb.ciNudges = undefined;
+				fb.ciStuckReported = undefined;
+			}
+			if (notes.length) t.notifyOrchestrator({ kind: "pr", from: r.id, name: r.name, text: notes.join("\n"), trigger: true });
 
-		// ---- nudge the worker -------------------------------------------------------------------
-		if (pr.state === "open") {
+			// ---- feed back ------------------------------------------------------------------------
+			if (pr.state !== "open") return;
 			if (pr.ci === "failing") await this.ciNudge(r, gpr, pr, ident, fb);
 
 			if (pr.mergeable === "conflicting") {
-				if (!fb.conflictSent && t.canNudge(r.id, true)) {
-					t.nudge(r.id, conflictMessage(ident, pr.url));
-					fb.conflictSent = true;
-				}
+				if (!fb.conflictSent && this.feedback(r, conflictMessage(ident, pr.url), true)) fb.conflictSent = true;
 			} else if (pr.mergeable === "mergeable") {
 				fb.conflictSent = undefined; // re-arm: only a computed "mergeable" proves the conflict is gone
 			}
 
 			const baseSha = gpr.baseRefOid;
-			if (pr.behindBase && pr.mergeable !== "conflicting" && baseSha && fb.behindBaseSha !== baseSha && t.canNudge(r.id)) {
-				t.nudge(r.id, behindBaseMessage(ident, pr.baseBranch ?? "the base branch", pr.url));
-				fb.behindBaseSha = baseSha;
+			if (pr.behindBase && pr.mergeable !== "conflicting" && baseSha && fb.behindBaseSha !== baseSha) {
+				if (this.feedback(r, behindBaseMessage(ident, pr.baseBranch ?? "the base branch", pr.url))) fb.behindBaseSha = baseSha;
 			}
+		} finally {
+			const patch: Pick<SessionRecord, "pr" | "prFeedback"> = {};
+			if (pr && prKey(pr) !== prKey(r.pr)) patch.pr = pr;
+			if (JSON.stringify(fb) !== JSON.stringify(r.prFeedback ?? null)) patch.prFeedback = fb;
+			if (patch.pr || patch.prFeedback) t.updatePr(r.id, patch);
 		}
+	}
 
-		const patch: Pick<SessionRecord, "pr" | "prFeedback"> = {};
-		if (prKey(pr) !== prKey(r.pr)) patch.pr = pr;
-		if (JSON.stringify(fb) !== JSON.stringify(r.prFeedback ?? null)) patch.prFeedback = fb;
-		if (patch.pr || patch.prFeedback) t.updatePr(r.id, patch);
+	/**
+	 * Deliver one piece of PR feedback. A publishing worker gets it (if it can take work now); a worker
+	 * with publish off was told not to push, so the orchestrator gets it instead. Returns true when
+	 * delivered (and so may be recorded as sent); false = held, try again on a later poll.
+	 */
+	private feedback(r: SessionRecord, text: string, urgent = false): boolean {
+		const t = this.o.target;
+		if (!r.publish) {
+			t.notifyOrchestrator({
+				kind: "pr",
+				from: r.id,
+				name: r.name,
+				text: `${r.id} has publish off, so this PR feedback was not sent to it:\n${text}`,
+				trigger: true,
+			});
+			return true;
+		}
+		if (!t.canNudge(r.id, urgent)) return false;
+		try {
+			t.nudge(r.id, text);
+			return true;
+		} catch {
+			return false; // the worker exited or was killed meanwhile: held, not a gh error
+		}
 	}
 
 	private async ciNudge(r: SessionRecord, gpr: GhPr, pr: PullRequestInfo, ident: string, fb: PrFeedbackState): Promise<void> {
@@ -317,13 +368,17 @@ export class PrObserver {
 			fb.ciProbe = probe;
 			return;
 		}
-		if (!t.canNudge(r.id)) return; // held: re-evaluated on a later poll
+		if (r.publish && !t.canNudge(r.id)) return; // held: re-evaluated on a later poll
 		const withLogs: CheckWithLog[] = [];
 		for (const c of checks) withLogs.push({ ...c, logTail: await this.o.gh.failedLogTail(t.repoRoot, c, LOG_TAIL_LINES) });
 		const sig = ciSignature(withLogs, pr.headSha);
+		if (sig === fb.ciSig) {
+			fb.ciProbe = probe;
+			return;
+		}
+		// the log fetch can take a while: feedback() re-checks the worker can still take work
+		if (!this.feedback(r, ciFailureMessage(ident, withLogs, pr.url))) return;
 		fb.ciProbe = probe;
-		if (sig === fb.ciSig) return;
-		t.nudge(r.id, ciFailureMessage(ident, withLogs, pr.url));
 		fb.ciSig = sig;
 		fb.ciNudges = (fb.ciNudges ?? 0) + 1;
 	}

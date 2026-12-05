@@ -199,7 +199,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			lastActivityAt: now,
 			createdAt: now,
 			unread: 0,
-			base: startPoint === "HEAD" ? undefined : startPoint.replace(/^origin\//, ""),
+			base: await wt.prBaseFor(reg.repoRoot, startPoint),
 			publish,
 		});
 		try {
@@ -381,8 +381,8 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		if (this.get(id)) this.d.registry.update(id, patch);
 	}
 
-	hasRemoteBranch(branch: string): Promise<boolean> {
-		return wt.remoteBranchExists(this.d.registry.repoRoot, branch);
+	remoteBranchSha(branch: string): Promise<string | undefined> {
+		return wt.remoteBranchSha(this.d.registry.repoRoot, branch);
 	}
 
 	// ---- internals ----------------------------------------------------------------------------
@@ -463,7 +463,9 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		if (!live?.handle || r.activity === "exited") throw new Error(`${id} has exited; restore it with orch_restore first`);
 		live.reported = false;
 		// the orchestrator's (or a peer's) involvement wins over the human's for idle notifications
-		if (live.source !== "orchestrator") live.source = source;
+		// a system (PR feedback) nudge never replaces who started the work it is queued behind
+		if (source === "system") live.source ??= "system";
+		else if (live.source !== "orchestrator") live.source = source;
 		this.d.registry.update(id, { activity: "active", lastActivityAt: Date.now() });
 		live.outbox.push({ wire: text, msg });
 		if (live.outbox.length > OUTBOX_MAX) live.outbox.splice(0, live.outbox.length - OUTBOX_MAX);
