@@ -61,6 +61,24 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 
 	const persistMode = () => pi.appendEntry(MODE_ENTRY, mode);
 
+	/**
+	 * Bring back workers interrupted by a reload / restart (in the background: session start and the
+	 * command return at once). One notice for the whole pass, to the human here and to the
+	 * orchestrator through its inbox (the manager adds that entry).
+	 */
+	const startAutoRestore = (m: Manager) => {
+		m.autoRestore().then(
+			(summary) => {
+				if (!summary || facade.current !== m) return;
+				const ctx = ctxRef;
+				if (ctx?.hasUI) ctx.ui.notify(summary.text, summary.failed.length ? "warning" : "info");
+			},
+			(err: unknown) => {
+				if (facade.current === m && ctxRef?.hasUI) ctxRef.ui.notify(`orchestrator: auto-restore failed: ${(err as Error).message}`, "error");
+			},
+		);
+	};
+
 	const activate = (ctx: ExtensionContext): string => {
 		const m = manager();
 		if (m.active) return "orchestrator mode is already on";
@@ -70,6 +88,7 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 		pi.setActiveTools([...READ_ONLY_TOOLS.filter((t) => available.has(t)), ...ORCHESTRATOR_TOOL_NAMES]);
 		mode.active = true;
 		m.setActive(true);
+		startAutoRestore(m);
 		return `orchestrator mode on (${m.orchestratorId}); ${m.list().length} worker(s)`;
 	};
 
@@ -133,10 +152,11 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (event) => {
 		const m = facade.current;
 		if (m) {
-			await m.shutdown();
+			// marks running workers interrupted (on disk) before disposing them; restored on the next start
+			await m.shutdown(event.reason);
 			m.registry.release();
 		}
 		facade.attach(undefined);
@@ -168,9 +188,9 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("orchestrator", {
-		description: "Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup",
+		description: "Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config",
 		getArgumentCompletions: (prefix) => {
-			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup"];
+			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup", "config"];
 			const items = subs.filter((s) => s.startsWith(prefix.trim())).map((s) => ({ value: s, label: s }));
 			return items.length ? items : null;
 		},
@@ -238,6 +258,18 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 								"\n",
 							),
 						);
+						break;
+					}
+					case "config": {
+						const [key, value] = rest;
+						if (!key) {
+							say(`autoRestore ${m.registry.settings.autoRestore ? "on" : "off"}`);
+							break;
+						}
+						if (key !== "autoRestore" || (value !== "on" && value !== "off")) throw new Error("usage: /orchestrator config [autoRestore on|off]");
+						m.setAutoRestore(value === "on");
+						say(`autoRestore ${value}`);
+						if (value === "on" && m.active) startAutoRestore(m);
 						break;
 					}
 					default:

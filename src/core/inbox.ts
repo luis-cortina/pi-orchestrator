@@ -9,7 +9,8 @@
  */
 import type { ReportKind } from "../types.ts";
 
-export type InboxKind = ReportKind | "message" | "idle";
+/** "notice": a note from the orchestrator machinery itself (e.g. workers restored after a reload). */
+export type InboxKind = ReportKind | "message" | "idle" | "notice";
 
 export interface InboxEntry {
 	kind: InboxKind;
@@ -32,6 +33,7 @@ export function renderEnvelope(entries: InboxEntry[]): string {
 	for (const e of coalesce(entries)) {
 		const repeat = e.repeat && e.repeat > 1 ? ` (repeated ${e.repeat} times)` : "";
 		if (e.kind === "message") out += `\n\n[from ${e.from}] ${e.text}`;
+		else if (e.kind === "notice") out += `\n\n[orchestrator-system] ${e.text}`;
 		else out += `\n\n[${e.kind}] ${e.from} "${e.name}"${repeat}${e.text ? `\n${e.text}` : ""}`;
 	}
 	return out;

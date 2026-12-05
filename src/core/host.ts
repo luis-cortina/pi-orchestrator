@@ -37,6 +37,8 @@ export interface WorkerHandle {
 	/** Start a turn when idle, queue as a follow-up when busy. Never throws; failures arrive as "error" events. */
 	send(text: string): void;
 	abort(): Promise<void>;
+	/** Remove every queued (not yet delivered) message and return the texts, steering first (pi's clearQueue). */
+	clearQueue(): string[];
 	dispose(): void;
 	lastAssistantText(): string | undefined;
 }
@@ -121,6 +123,9 @@ export class SdkSessionHost implements SessionHost {
 			else if (m.role === "assistant") {
 				const text = textOf(m.content);
 				if (text) history.push({ type: "assistant", text, done: true });
+				if (Array.isArray(m.content))
+					for (const c of m.content as Array<{ type?: string; id?: string; name?: string; arguments?: unknown }>)
+						if (c?.type === "toolCall") history.push({ type: "tool_start", id: c.id ?? "", name: c.name ?? "tool", args: c.arguments });
 			} else if (m.role === "toolResult")
 				history.push({ type: "tool_end", id: m.toolCallId ?? "", name: m.toolName ?? "tool", text: textOf(m.content), isError: !!m.isError });
 		}
@@ -169,6 +174,10 @@ export class SdkSessionHost implements SessionHost {
 					});
 			},
 			abort: () => session.abort(),
+			clearQueue() {
+				const { steering, followUp } = session.clearQueue();
+				return [...steering, ...followUp];
+			},
 			dispose: () => session.dispose(),
 			lastAssistantText: () => session.getLastAssistantText(),
 		};

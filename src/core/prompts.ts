@@ -79,3 +79,21 @@ Use orch_report to keep the orchestrator informed:
 
 Message the orchestrator (${p.orchestratorId}) or a peer worker with orch_send only for true blockers, cross-session coordination, or decisions you cannot resolve locally. orch_list shows the other sessions. Messages you receive are framed "[from <session-id>] ...".`;
 }
+
+/** What stopped the host, in words, for an InterruptedState.reason. */
+export function interruptionCause(reason: string): string {
+	switch (reason) {
+		case "reload":
+			return "reload";
+		case "quit":
+		case "host_exited":
+			return "restart";
+		default:
+			return "session switch";
+	}
+}
+
+/** First message a worker gets after it was restored mid-turn. */
+export function continuationMessage(reason: string): string {
+	return `[from orchestrator-system] Your session was interrupted by a ${interruptionCause(reason)} of the host. Continue the task from where you stopped; check \`git status\` first.`;
+}

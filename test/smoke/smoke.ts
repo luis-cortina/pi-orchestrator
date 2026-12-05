@@ -9,125 +9,10 @@
  * report to reach the orchestrator, checks worktree/branch/commit/registry, kills the worker and
  * checks the clean worktree is gone and the branch kept. Exits non-zero on failure.
  */
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-
-const MODEL = process.env.SMOKE_MODEL ?? "openai-codex/gpt-6-luna";
-const TIMEOUT_MS = Number(process.env.SMOKE_TIMEOUT_MS ?? 6 * 60_000);
-const EXT = resolve(dirname(fileURLToPath(import.meta.url)), "../../src/index.ts");
-const PI = process.env.PI_BIN ?? "pi";
-
-const results: Array<{ name: string; ok: boolean; detail?: string }> = [];
-function check(name: string, ok: boolean, detail?: string): void {
-	results.push({ name, ok, detail });
-	console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail && !ok ? `\n      ${detail}` : ""}`);
-}
-
-const gitEnv = { GIT_AUTHOR_NAME: "smoke", GIT_AUTHOR_EMAIL: "smoke@example.invalid", GIT_COMMITTER_NAME: "smoke", GIT_COMMITTER_EMAIL: "smoke@example.invalid" };
-const sh = (cwd: string, cmd: string) => execFileSync("sh", ["-c", cmd], { cwd, env: { ...process.env, ...gitEnv } }).toString().trim();
-const trySh = (cwd: string, cmd: string) => {
-	try {
-		return sh(cwd, cmd);
-	} catch {
-		return undefined;
-	}
-};
-
-// ---- tiny JSONL RPC client --------------------------------------------------------------------
-
-type Rec = Record<string, any>;
-class Rpc {
-	private buf = "";
-	private seq = 0;
-	private waiters = new Map<string, (r: Rec) => void>();
-	private listeners = new Set<(r: Rec) => void>();
-	readonly log: Rec[] = [];
-	readonly proc: ChildProcess;
-	stderr = "";
-
-	constructor(cwd: string, env: NodeJS.ProcessEnv) {
-		this.proc = spawn(PI, ["--mode", "rpc", "--no-session", "--no-extensions", "-e", EXT, "--model", MODEL, "--thinking", "off"], {
-			cwd,
-			env,
-			stdio: ["pipe", "pipe", "pipe"],
-		});
-		this.proc.stdout!.setEncoding("utf8");
-		this.proc.stdout!.on("data", (chunk: string) => {
-			this.buf += chunk;
-			for (let i = this.buf.indexOf("\n"); i >= 0; i = this.buf.indexOf("\n")) {
-				const line = this.buf.slice(0, i).replace(/\r$/, "");
-				this.buf = this.buf.slice(i + 1);
-				if (!line.trim()) continue;
-				let rec: Rec;
-				try {
-					rec = JSON.parse(line);
-				} catch {
-					continue;
-				}
-				this.log.push(rec);
-				if (rec.type === "response" && rec.id && this.waiters.has(rec.id)) {
-					this.waiters.get(rec.id)!(rec);
-					this.waiters.delete(rec.id);
-				}
-				for (const l of this.listeners) l(rec);
-			}
-		});
-		this.proc.stderr!.on("data", (d) => {
-			this.stderr += d;
-		});
-	}
-
-	send(cmd: Rec): Promise<Rec> {
-		const id = `c${++this.seq}`;
-		return new Promise((res) => {
-			this.waiters.set(id, res);
-			this.proc.stdin!.write(`${JSON.stringify({ ...cmd, id })}\n`);
-		});
-	}
-
-	waitFor(pred: (r: Rec) => boolean, ms: number, what: string): Promise<Rec> {
-		const seen = this.log.find(pred);
-		if (seen) return Promise.resolve(seen);
-		return new Promise((res, rej) => {
-			const t = setTimeout(() => {
-				this.listeners.delete(l);
-				rej(new Error(`timed out after ${ms}ms waiting for ${what}`));
-			}, ms);
-			const l = (r: Rec) => {
-				if (pred(r)) {
-					clearTimeout(t);
-					this.listeners.delete(l);
-					res(r);
-				}
-			};
-			this.listeners.add(l);
-		});
-	}
-
-	notifications(): string[] {
-		return this.log.filter((r) => r.type === "extension_ui_request" && r.method === "notify").map((r) => String(r.message));
-	}
-
-	async close(): Promise<void> {
-		this.proc.stdin!.end();
-		await new Promise<void>((res) => {
-			const t = setTimeout(() => {
-				this.proc.kill("SIGKILL");
-				res();
-			}, 15_000);
-			this.proc.on("exit", () => {
-				clearTimeout(t);
-				res();
-			});
-		});
-	}
-}
-
-const isInbox = (r: Rec) => r.type === "message_end" && r.message?.role === "custom" && r.message?.customType === "orchestrator-inbox";
-const inboxText = (r: Rec) => (typeof r.message?.content === "string" ? r.message.content : JSON.stringify(r.message?.content));
+import { join } from "node:path";
+import { check, gitEnv, inboxText, isInbox, MODEL, type Rec, Rpc, results, sh, TIMEOUT_MS, trySh } from "./rpc.ts";
 
 // ---- the scenario ---------------------------------------------------------------------------------
 
@@ -147,7 +32,7 @@ async function main(): Promise<number> {
 		check("mode-on notification", true);
 
 		const task =
-			'Spawn exactly one worker named "smoke file" with this task: "Create a file named SMOKE.txt containing exactly the line: smoke ok. ' +
+			'Spawn exactly one worker named "smoke file" with this task: "Create a file named SMOKE.txt whose only line is smoke ok (two words, no punctuation). ' +
 			'Commit it on your current branch with the message: add smoke file. Then call orch_report with kind done and a one-line note." ' +
 			"Do not do anything else and do not spawn more than one worker.";
 		const p = await rpc.send({ type: "prompt", message: task });
