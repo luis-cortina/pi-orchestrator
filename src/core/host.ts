@@ -14,7 +14,9 @@ export type WorkerEvent =
 	| { type: "tool_start"; id: string; name: string; args: unknown }
 	| { type: "tool_end"; id: string; name: string; text: string; isError: boolean }
 	/** A prompt could not be delivered or the session failed. */
-	| { type: "error"; message: string };
+	| { type: "error"; message: string }
+	/** The session's pending-message queue changed (pi's `queue_update`); texts in delivery order. */
+	| { type: "queue"; steering: readonly string[]; followUp: readonly string[] };
 
 export interface StartOptions {
 	id: string;
@@ -156,6 +158,9 @@ export class SdkSessionHost implements SessionHost {
 					break;
 				case "tool_execution_end":
 					onEvent({ type: "tool_end", id: e.toolCallId, name: e.toolName, text: textOf(e.result?.content), isError: e.isError });
+					break;
+				case "queue_update":
+					onEvent({ type: "queue", steering: [...e.steering], followUp: [...e.followUp] });
 					break;
 			}
 		});

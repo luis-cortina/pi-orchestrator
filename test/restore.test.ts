@@ -49,7 +49,14 @@ test("shutdown marks running workers interrupted (mid-turn with queue, idle) and
 		const db = disk.find((r) => r.id === b.id)!;
 		assert.equal(da.interrupted.reason, "reload");
 		assert.equal(da.interrupted.midTurn, true);
-		assert.deepEqual(da.interrupted.queued, [`[from ${h.m.orchestratorId}] first follow-up`, "second follow-up"]);
+		assert.deepEqual(
+			da.interrupted.queued.map((q: Record<string, unknown>) => [q.wire, q.text, q.from]),
+			[
+				[`[from ${h.m.orchestratorId}] first follow-up`, "first follow-up", "orchestrator"],
+				["second follow-up", "second follow-up", "user"],
+			],
+			"what was queued, with who sent it (main's queue tracking)",
+		);
 		assert.equal(db.interrupted.midTurn, false);
 		assert.deepEqual(db.interrupted.queued, []);
 		assert.equal(da.activity, "exited");
@@ -119,6 +126,11 @@ test("reload: mid-turn worker resumes natively, gets one continuation message, t
 		assert.deepEqual(wa.sent, [continuationMessage("reload")]);
 		assert.match(wa.sent[0], /^\[from orchestrator-system\] Your session was interrupted by a reload of the host\. .*git status/);
 		assert.deepEqual(wa.followUps, [`[from ${h1.m.orchestratorId}] q1`, "q2"], "queued messages re-queued in order after it");
+		assert.deepEqual(
+			h1.m.queued(a.id).map((q) => [q.text, q.from]),
+			[["q1", "orchestrator"], ["q2", "user"]],
+			"the session view shows the re-queued messages with their original senders",
+		);
 
 		const wb = h1.host.h(b.id);
 		assert.equal(wb.opts.sessionFile, fb);

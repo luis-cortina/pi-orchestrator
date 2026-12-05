@@ -32,7 +32,7 @@ async function main(): Promise<number> {
 		check("mode-on notification", true);
 
 		const task =
-			'Spawn exactly one worker named "smoke file" with this task: "Create a file named SMOKE.txt whose only line is smoke ok (two words, no punctuation). ' +
+			'Spawn exactly one worker named "smoke file" with this task: "Create a file named SMOKE.txt containing exactly the line: smoke ok. ' +
 			'Commit it on your current branch with the message: add smoke file. Then call orch_report with kind done and a one-line note." ' +
 			"Do not do anything else and do not spawn more than one worker.";
 		const p = await rpc.send({ type: "prompt", message: task });

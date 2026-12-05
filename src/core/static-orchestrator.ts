@@ -34,6 +34,8 @@ export function createStaticOrchestrator(
 		get: (id) => records.get(id),
 		byIndex: (n) => live().find((r) => r.index === n),
 		transcript: (id) => items.get(id) ?? [],
+		queued: () => [],
+		takeQueued: () => [],
 		onChange(listener) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);

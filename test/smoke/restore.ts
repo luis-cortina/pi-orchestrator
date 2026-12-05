@@ -100,7 +100,8 @@ async function main(): Promise<number> {
 		console.log(`      ${inboxText(done).replace(/\n/g, "\n      ")}`);
 		const inboxSince = rpc.log.slice(reloadAt).filter(isInbox).map(inboxText).join("\n");
 		check("orchestrator inbox got the restore line", /\[orchestrator-system\] restored 1 worker after reload \(1 continuing\)/.test(inboxSince), inboxSince.slice(0, 500));
-		check("ONE.txt + TWO.txt committed on the worker branch", trySh(repo, `git show ${w.branch}:ONE.txt`) === "one" && trySh(repo, `git show ${w.branch}:TWO.txt`) === "two");
+		// the files' content is the model's wording: only check they were committed
+		check("ONE.txt + TWO.txt committed on the worker branch", trySh(repo, `git cat-file -e ${w.branch}:ONE.txt && git cat-file -e ${w.branch}:TWO.txt && echo yes`) === "yes");
 		await until(() => orchIdle(rpc) && worker()?.status === "idle", 3 * 60_000, "orchestrator and worker to settle");
 
 		// ---- phase 2: quit and restart pi with the worker idle -----------------------------------

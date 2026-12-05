@@ -3,8 +3,17 @@
  *
  * Registered shortcuts do not fire while this has focus, so every key is handled in handleInput.
  */
-import { Input, matchesKey, truncateToWidth, wrapTextWithAnsi, type Focusable } from "@earendil-works/pi-tui";
-import type { Orchestrator, OrchestratorChange, TranscriptItem } from "../types.ts";
+import {
+	Input,
+	matchesKey,
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
+	type Focusable,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
+import type { Orchestrator, OrchestratorChange, QueuedMessage, TranscriptItem } from "../types.ts";
 import { sanitize, statusText, type UiTheme } from "./format.ts";
 
 const HEADER_LINES = 3; // title, branch/worktree, rule
@@ -12,7 +21,30 @@ const FOOTER_LINES = 3; // rule, input, help/message
 const TOOL_MAX_LINES = 6;
 
 export const HELP =
-	"enter send · esc back · ↑↓ pgup/pgdn scroll · ctrl+c abort turn · ctrl+x kill · alt/ctrl+1-9 switch";
+	"enter send · esc back · ↑↓ pgup/pgdn wheel scroll · end bottom · ctrl+c abort turn · ctrl+x kill · alt/ctrl+1-9 switch";
+
+/** Who a queued message is from, as shown in its label. */
+function senderLabel(m: QueuedMessage): string {
+	if (m.from === "user") return "";
+	return ` from ${m.fromId ?? m.from}`;
+}
+
+/**
+ * The queued-messages block shown above the input line, one line per message (oldest first), like pi's
+ * "Follow-up: …" lines. At most `max` lines: when there are more messages the last line counts the rest.
+ */
+export function renderQueued(theme: UiTheme, queued: readonly QueuedMessage[], width: number, max: number): string[] {
+	if (!queued.length || max < 1) return [];
+	const line = (m: QueuedMessage) => {
+		const label = `queued${senderLabel(m)}: `;
+		const body = sanitize(m.text).replace(/\s*\n\s*/g, " ⏎ ").trim();
+		return truncateToWidth(theme.fg("dim", `${label}${body}`), width);
+	};
+	if (queued.length <= max) return queued.map(line);
+	const shown = queued.slice(0, max - 1).map(line);
+	shown.push(truncateToWidth(theme.fg("dim", `… ${queued.length - (max - 1)} more queued`), width));
+	return shown;
+}
 
 export interface SessionViewHost {
 	/** Terminal height in rows. */
@@ -45,10 +77,24 @@ export function renderItem(theme: UiTheme, item: TranscriptItem, width: number):
 	}
 }
 
+/**
+ * Unsent input per worker, kept across view switches and close/reopen (a new SessionView is built each time
+ * the view opens), so text typed for a worker, or queued messages ctrl+c moved back, are never sent to
+ * another worker or lost when the view closes. Keyed by orchestrator so separate instances never mix.
+ */
+const drafts = new WeakMap<Orchestrator, Map<string, string>>();
+function draftsOf(orch: Orchestrator): Map<string, string> {
+	let m = drafts.get(orch);
+	if (!m) drafts.set(orch, (m = new Map()));
+	return m;
+}
+
 export class SessionView implements Focusable {
 	private readonly input = new Input({ prompt: "> " });
 	/** Lines scrolled up from the bottom; 0 = follow live output. */
 	private scroll = 0;
+	/** Transcript length at the last render, to keep a scrolled-up view still while output grows. */
+	private lastTotal: number | undefined;
 	private message: { text: string; color: "error" | "warning" | "muted" } | undefined;
 	private confirmKill = false;
 	private cache: { width: number; lines: string[] } | undefined;
@@ -68,6 +114,17 @@ export class SessionView implements Focusable {
 		this.input.onSubmit = (value) => this.submit(value);
 		this.unsubscribe = orch.onChange((e) => this.onChange(e));
 		this.orch.markViewed(id);
+		this.loadDraft();
+	}
+
+	private saveDraft(): void {
+		const value = this.input.getValue();
+		if (value.trim()) draftsOf(this.orch).set(this.id, value);
+		else draftsOf(this.orch).delete(this.id);
+	}
+
+	private loadDraft(): void {
+		this.input.setValue(draftsOf(this.orch).get(this.id) ?? "");
 	}
 
 	get focused(): boolean {
@@ -97,8 +154,11 @@ export class SessionView implements Focusable {
 			this.flash(`no worker in slot ${n}`, "warning");
 			return;
 		}
+		this.saveDraft();
 		this.id = rec.id;
+		this.loadDraft();
 		this.scroll = 0;
+		this.lastTotal = undefined;
 		this.cache = undefined;
 		this.confirmKill = false;
 		this.message = undefined;
@@ -119,6 +179,47 @@ export class SessionView implements Focusable {
 		this.orch.sendFromUser(id, text).catch((err: unknown) => {
 			this.flash(`send failed: ${err instanceof Error ? err.message : String(err)}`, "error");
 		});
+	}
+
+	/**
+	 * ctrl+c: like pi's escape, take the queued messages back into the input line, then abort the turn.
+	 * The queue is taken synchronously, before the abort is awaited, so the messages are in the input
+	 * whatever the view does next (switch, close) and nothing queued runs after the abort unseen.
+	 */
+	private abortTurn(): void {
+		const id = this.id;
+		const restored = this.orch.takeQueued(id);
+		const note = restored.length
+			? ` · ${restored.length} queued message${restored.length === 1 ? "" : "s"} moved back to the input`
+			: "";
+		if (restored.length) {
+			const text = restored
+				.map((m) => (m.from === "user" ? m.text : `[from ${m.fromId ?? m.from}] ${m.text}`))
+				.join(" ")
+				.replace(/\s*\n\s*/g, " ");
+			const current = this.input.getValue().trim();
+			this.input.setValue(current ? `${text} ${current}` : text);
+			this.flash(`aborting${note}`);
+		}
+		this.orch.abort(id).then(
+			() => {
+				if (this.id === id) this.flash(`abort requested${note}`);
+			},
+			(err: unknown) => this.flash(`abort failed: ${err instanceof Error ? err.message : String(err)}`, "error"),
+		);
+	}
+
+	/** Mouse wheel / trackpad scrolls the transcript (pi routes wheel events to the overlay under the pointer). */
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (event.type !== "wheel" || !event.wheelDelta) return undefined;
+		this.scrollBy(-event.wheelDelta);
+		this.host.requestRender();
+		return { handled: true, render: true };
+	}
+
+	/** Positive = towards older output. */
+	private scrollBy(lines: number): void {
+		this.scroll = Math.max(0, this.scroll + lines);
 	}
 
 	handleInput(data: string): void {
@@ -154,20 +255,27 @@ export class SessionView implements Focusable {
 			this.host.close();
 			return;
 		} else if (matchesKey(data, "ctrl+c")) {
-			this.orch.abort(this.id).then(
-				() => this.flash("abort requested"),
-				(err: unknown) => this.flash(`abort failed: ${err instanceof Error ? err.message : String(err)}`, "error"),
-			);
+			this.abortTurn();
 		} else if (matchesKey(data, "ctrl+x")) {
 			this.confirmKill = true;
-		} else if (matchesKey(data, "up")) {
-			this.scroll += 1;
-		} else if (matchesKey(data, "down")) {
-			this.scroll = Math.max(0, this.scroll - 1);
-		} else if (matchesKey(data, "pageUp")) {
-			this.scroll += page;
-		} else if (matchesKey(data, "pageDown")) {
-			this.scroll = Math.max(0, this.scroll - page);
+		} else if (matchesKey(data, "up") || matchesKey(data, "shift+up")) {
+			this.scrollBy(1);
+		} else if (matchesKey(data, "down") || matchesKey(data, "shift+down")) {
+			this.scrollBy(-1);
+		} else if (matchesKey(data, "pageUp") || matchesKey(data, "shift+pageUp")) {
+			this.scrollBy(page);
+		} else if (matchesKey(data, "pageDown") || matchesKey(data, "shift+pageDown")) {
+			this.scrollBy(-page);
+		} else if (matchesKey(data, "ctrl+home")) {
+			this.scroll = Number.MAX_SAFE_INTEGER; // clamped to the top in render
+		} else if (matchesKey(data, "ctrl+end")) {
+			this.scroll = 0;
+		} else if (matchesKey(data, "home") && !this.input.getValue()) {
+			this.scroll = Number.MAX_SAFE_INTEGER;
+		} else if (matchesKey(data, "end")) {
+			// back to the live bottom; the input still moves its cursor to the end
+			this.scroll = 0;
+			this.input.handleInput(data);
 		} else {
 			this.message = undefined;
 			this.input.handleInput(data);
@@ -199,9 +307,15 @@ export class SessionView implements Focusable {
 				]
 			: [t.fg("error", `session ${this.id} no longer exists`), ""];
 
-		const bodyHeight = rows - HEADER_LINES - FOOTER_LINES;
+		const room = rows - HEADER_LINES - FOOTER_LINES;
+		// queued messages sit above the input; they never take more than a third of the screen
+		const queued = renderQueued(t, this.orch.queued(this.id), width, Math.max(1, Math.floor(room / 3)));
+		const bodyHeight = room - queued.length;
 		this.lastBodyHeight = bodyHeight;
 		const all = this.transcriptLines(width);
+		// scrolled up: stay on the same lines while new output arrives below
+		if (this.scroll > 0 && this.lastTotal !== undefined && all.length > this.lastTotal) this.scroll += all.length - this.lastTotal;
+		this.lastTotal = all.length;
 		const maxScroll = Math.max(0, all.length - bodyHeight);
 		this.scroll = Math.min(this.scroll, maxScroll);
 		const end = all.length - this.scroll;
@@ -209,12 +323,19 @@ export class SessionView implements Focusable {
 		if (body.length === 0) body.push(t.fg("dim", "(no transcript yet)"));
 		while (body.length < bodyHeight) body.push("");
 
+		let below = rule;
+		if (this.scroll > 0) {
+			const label = ` ↓ ${this.scroll} more line${this.scroll === 1 ? "" : "s"} · end jumps to bottom `;
+			const fill = Math.max(0, width - 2 - visibleWidth(label));
+			below = t.fg("border", "──") + t.fg("warning", label) + t.fg("border", "─".repeat(fill));
+		}
+
 		let bottom: string;
 		if (this.confirmKill) bottom = t.fg("warning", `kill ${this.id}? worktree removed if clean, branch kept. y = kill, any other key cancels`);
 		else if (this.message) bottom = t.fg(this.message.color, this.message.text);
-		else bottom = t.fg("dim", this.scroll > 0 ? `↑ scrolled ${this.scroll} lines · ${HELP}` : HELP);
+		else bottom = t.fg("dim", HELP);
 
-		const lines = [...header, rule, ...body, rule, this.input.render(width)[0] ?? "", bottom];
+		const lines = [...header, rule, ...body, below, ...queued, this.input.render(width)[0] ?? "", bottom];
 		return lines.map((l) => truncateToWidth(l, width));
 	}
 
@@ -224,6 +345,7 @@ export class SessionView implements Focusable {
 	}
 
 	dispose(): void {
+		this.saveDraft();
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
 	}
