@@ -1,0 +1,330 @@
+/**
+ * PR feedback loop, after AO's SCM observer + lifecycle reactions (observe/scm/observer.go,
+ * lifecycle/reactions.go). The extension never opens a PR: the worker does; this observes it and
+ * feeds back.
+ *
+ * Every POLL_MS while the mode is on and this process owns the repo, for each live worker whose
+ * branch has been pushed (or which already has a PR), find the PR by head branch with gh, persist
+ * it on the session record, and:
+ * - tell the orchestrator (inbox, kind "pr") when the PR is first seen, when CI turns green on the
+ *   current head, and when it is merged or closed;
+ * - CI failing on the current head: send the worker AO's CI message (deduped by check name + head +
+ *   status + log tail), at most CI_NUDGE_BUDGET times per PR, then a [stuck] report to the orchestrator;
+ * - conflicting: AO's merge-conflict message, once, re-armed when the PR is mergeable again;
+ * - behind base (and not conflicting): one "update your branch" message per base-branch head.
+ *
+ * Nudges are held (not recorded, so they fire later) while the worker is exited, terminated, still
+ * starting, or waiting on input; the conflict nudge, like AO's urgent nudge, still reaches a worker
+ * waiting on input. gh errors back the poll off (POLL_MS doubling to MAX_BACKOFF_MS); a missing or
+ * unauthenticated gh disables the observer with one notice.
+ */
+import type { PrFeedbackState, PullRequestInfo, SessionRecord } from "../types.ts";
+import { type FailedCheck, type GhClient, GhError, type GhPr, failedChecks, mergeability, pickPr, prState, toPrInfo } from "./gh.ts";
+import type { InboxEntry } from "./inbox.ts";
+
+export const POLL_MS = 30_000;
+export const MAX_BACKOFF_MS = 10 * 60_000;
+export const CI_NUDGE_BUDGET = 5;
+export const LOG_TAIL_LINES = 20;
+
+/** What the observer needs from the manager (the Manager implements it). */
+export interface PrObserverTarget {
+	readonly active: boolean;
+	readonly repoRoot: string;
+	isOwner(): boolean;
+	/** Live (not terminated) worker records. */
+	prWorkers(): SessionRecord[];
+	/** May a nudge be delivered now? urgent = also while the worker waits on input. */
+	canNudge(id: string, urgent?: boolean): boolean;
+	/** Deliver as the orchestrator system: starts a turn when idle, queued as a follow-up when busy. */
+	nudge(id: string, text: string): void;
+	notifyOrchestrator(entry: InboxEntry): void;
+	updatePr(id: string, patch: Pick<SessionRecord, "pr" | "prFeedback">): void;
+	hasRemoteBranch(branch: string): Promise<boolean>;
+}
+
+export interface PrObserverOptions {
+	target: PrObserverTarget;
+	gh: GhClient;
+	/** One-off user-facing notice (disabled observer). */
+	notice: (text: string, level: "info" | "warning") => void;
+	intervalMs?: number;
+	maxBackoffMs?: number;
+	now?: () => number;
+	/** Timer seam for tests; returns a cancel function. */
+	schedule?: (fn: () => void, ms: number) => () => void;
+}
+
+const defaultSchedule = (fn: () => void, ms: number) => {
+	const t = setTimeout(fn, ms);
+	t.unref?.();
+	return () => clearTimeout(t);
+};
+
+/** AO's prIdentity: `PR #12 "title" (branch → base)`. */
+export function prIdentity(pr: Pick<PullRequestInfo, "number" | "title" | "baseBranch">, branch?: string): string {
+	let id = `PR #${pr.number}`;
+	if (pr.title) id += ` ${JSON.stringify(clean(pr.title))}`;
+	if (branch && pr.baseBranch) id += ` (${clean(branch)} → ${clean(pr.baseBranch)})`;
+	return id;
+}
+
+/** Strip control characters (keeps newlines and tabs) so CI output cannot drive a terminal. */
+export function clean(s: string): string {
+	// eslint-disable-next-line no-control-regex
+	return s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+}
+
+function fence(text: string): string {
+	let f = "```";
+	while (text.includes(f)) f += "`";
+	return f;
+}
+
+export interface CheckWithLog extends FailedCheck {
+	logTail?: string;
+}
+
+/** AO's formatCIFailureMessage, with "your PR" replaced by the PR identity and the PR url appended. */
+export function ciFailureMessage(ident: string, checks: CheckWithLog[], url: string): string {
+	let msg = `CI is failing on ${ident}.\n`;
+	for (const ch of checks) {
+		msg += `\nFailed: ${clean(ch.name).trim() || "unnamed check"} (${ch.status || "failed"})`;
+		if (ch.url) msg += `\nFailure URL: ${clean(ch.url)}`;
+		if (ch.logTail) {
+			const tail = clean(ch.logTail);
+			const n = tail.split("\n").length;
+			const f = fence(tail);
+			msg += `\n\nLog tail (last ${n} ${n === 1 ? "line" : "lines"}):\n${f}\n${tail}\n${f}`;
+		}
+		msg += "\n";
+	}
+	msg += "\nUse the included log tail and failure URL first; fetch full CI logs only if you need additional context. Fix the issues and push again.";
+	if (url) msg += `\nPR: ${clean(url)}`;
+	return msg;
+}
+
+export function conflictMessage(ident: string, url: string): string {
+	return `There are merge conflicts on ${ident}. Rebase onto the base branch and resolve them.${url ? `\nPR: ${clean(url)}` : ""}`;
+}
+
+export function behindBaseMessage(ident: string, base: string, url: string): string {
+	return (
+		`${ident} is behind its base branch ${base}. Update your branch from ${base}: fetch origin, then merge origin/${base} into your branch ` +
+		`(preferred: it avoids a force push) or rebase onto it, run the tests, and push again. ` +
+		`Push without force unless you rebased your own branch.${url ? `\nPR: ${clean(url)}` : ""}`
+	);
+}
+
+export function ciStuckNote(ident: string, url: string, checks: FailedCheck[]): string {
+	return (
+		`CI keeps failing on ${ident} (${url}): ${CI_NUDGE_BUDGET} automated fix requests were sent and checks still fail ` +
+		`(${checks.map((c) => c.name).join(", ")}). Automatic CI nudges for this PR stopped; decide how to proceed.`
+	);
+}
+
+const ciProbe = (checks: FailedCheck[], head: string) => checks.map((c) => [c.name, head, c.status, c.url ?? ""].join("\0")).join("\x01");
+const ciSignature = (checks: CheckWithLog[], head: string) =>
+	checks.map((c) => [c.name, head, c.status, c.url ?? "", c.logTail ?? ""].join("\0")).join("\x01");
+
+/** Persisted PR info without the timestamp, for change detection. */
+const prKey = (p: PullRequestInfo | undefined) => (p ? JSON.stringify({ ...p, observedAt: 0 }) : "");
+
+export class PrObserver {
+	private readonly o: Required<Omit<PrObserverOptions, "schedule" | "now">> & Pick<PrObserverOptions, "schedule" | "now">;
+	private running = false;
+	private gen = 0;
+	private cancel: (() => void) | undefined;
+	private checked = false;
+	private disabled: string | undefined;
+	private failures = 0;
+	private lastError: string | undefined;
+	private nextDelay = 0;
+	/** In-flight tick, so tests (and stop) can await it. */
+	private inflight: Promise<void> | undefined;
+
+	constructor(opts: PrObserverOptions) {
+		this.o = { intervalMs: POLL_MS, maxBackoffMs: MAX_BACKOFF_MS, ...opts };
+	}
+
+	get isRunning(): boolean {
+		return this.running;
+	}
+
+	/** One-line state for /orchestrator status. */
+	status(): string {
+		if (this.disabled) return `PR tracking disabled: ${this.disabled}`;
+		if (!this.running) return "PR tracking stopped";
+		if (this.failures) return `PR tracking backing off (retry in ${Math.round(this.nextDelay / 1000)}s): ${this.lastError ?? "gh error"}`;
+		return `PR tracking on (every ${Math.round(this.o.intervalMs / 1000)}s)`;
+	}
+
+	/** Start polling (first poll right away). Idempotent. */
+	start(): void {
+		if (this.running || this.disabled) return;
+		this.running = true;
+		this.failures = 0;
+		const gen = ++this.gen;
+		this.arm(gen, 0);
+	}
+
+	stop(): void {
+		this.running = false;
+		this.gen++;
+		this.cancel?.();
+		this.cancel = undefined;
+	}
+
+	/** Wait for a poll in progress (tests). */
+	async idle(): Promise<void> {
+		await this.inflight;
+	}
+
+	private arm(gen: number, ms: number): void {
+		const schedule = this.o.schedule ?? defaultSchedule;
+		this.nextDelay = ms;
+		this.cancel = schedule(() => {
+			this.inflight = this.tick(gen);
+		}, ms);
+	}
+
+	/** One poll plus rescheduling / back-off. */
+	async tick(gen = this.gen): Promise<void> {
+		if (!this.running || gen !== this.gen) return;
+		this.cancel = undefined;
+		let delay = this.o.intervalMs;
+		try {
+			if (!this.checked) {
+				await this.o.gh.check(this.o.target.repoRoot);
+				this.checked = true;
+			}
+			await this.poll();
+			this.failures = 0;
+			this.lastError = undefined;
+		} catch (err) {
+			const kind = err instanceof GhError ? err.kind : "other";
+			if (kind === "missing" || kind === "auth" || kind === "no_repo") {
+				this.disable(
+					kind === "missing"
+						? "gh is not installed; install the GitHub CLI to track worker PRs"
+						: kind === "auth"
+							? "gh is not authenticated; run `gh auth login` to track worker PRs"
+							: "this repository has no GitHub remote gh can use",
+				);
+				return;
+			}
+			this.failures++;
+			this.lastError = (err as Error).message.split("\n")[0].slice(0, 200);
+			delay = Math.min(this.o.intervalMs * 2 ** this.failures, this.o.maxBackoffMs);
+		}
+		if (this.running && gen === this.gen) this.arm(gen, delay);
+	}
+
+	private disable(reason: string): void {
+		this.stop();
+		this.disabled = reason;
+		this.o.notice(`PR tracking disabled: ${reason}. Restart pi after fixing it.`, "warning");
+	}
+
+	/** One pass over the workers. Throws on gh errors (the caller backs off). */
+	async poll(): Promise<void> {
+		const t = this.o.target;
+		if (!t.active || !t.isOwner()) return;
+		for (const r of t.prWorkers()) {
+			if (!r.pr && !(await t.hasRemoteBranch(r.branch))) continue;
+			const pr = pickPr(await this.o.gh.prsForBranch(t.repoRoot, r.branch));
+			if (pr) await this.observe(r, pr);
+		}
+	}
+
+	private async observe(r: SessionRecord, gpr: GhPr): Promise<void> {
+		const t = this.o.target;
+		const gh = this.o.gh;
+		const now = this.o.now?.() ?? Date.now();
+		const isNew = r.prFeedback?.url !== gpr.url;
+		const fb: PrFeedbackState = isNew ? { url: gpr.url } : { ...r.prFeedback! };
+
+		// behind base: GitHub's BEHIND merge state, else a compare of base head vs PR head (cached per pair)
+		let behindBy: number | undefined;
+		if (prState(gpr) === "open" && mergeability(gpr) !== "conflicting" && gpr.baseRefOid && gpr.headRefOid) {
+			const key = `${gpr.baseRefOid}..${gpr.headRefOid}`;
+			if (fb.behindKey === key) behindBy = fb.behindBy;
+			else {
+				behindBy = await gh.behindBy(t.repoRoot, gpr.baseRefOid, gpr.headRefOid);
+				if (behindBy !== undefined) {
+					fb.behindKey = key;
+					fb.behindBy = behindBy;
+				}
+			}
+		}
+		const pr = toPrInfo(gpr, behindBy, now);
+		const ident = prIdentity(pr, r.branch);
+
+		// ---- tell the orchestrator --------------------------------------------------------------
+		const notes: string[] = [];
+		if (isNew) {
+			const facts = pr.state === "open" ? ` (CI ${pr.ci}, ${pr.mergeable}${pr.draft ? ", draft" : ""})` : ` (${pr.state})`;
+			notes.push(`${ident} opened: ${pr.url}${facts}`);
+		} else if (fb.notifiedState !== pr.state) {
+			if (pr.state === "merged") notes.push(`${ident} was merged: ${pr.url}`);
+			else if (pr.state === "closed") notes.push(`${ident} was closed without merging: ${pr.url}`);
+			else notes.push(`${ident} was reopened: ${pr.url}`);
+		}
+		fb.notifiedState = pr.state;
+		if (pr.state === "open" && pr.ci === "passing" && pr.headSha && fb.greenSha !== pr.headSha) {
+			notes.push(`CI is passing on ${ident} at ${pr.headSha.slice(0, 7)}: ${pr.url}`);
+			fb.greenSha = pr.headSha;
+		}
+		if (notes.length) t.notifyOrchestrator({ kind: "pr", from: r.id, name: r.name, text: notes.join("\n"), trigger: true });
+
+		// ---- nudge the worker -------------------------------------------------------------------
+		if (pr.state === "open") {
+			if (pr.ci === "failing") await this.ciNudge(r, gpr, pr, ident, fb);
+
+			if (pr.mergeable === "conflicting") {
+				if (!fb.conflictSent && t.canNudge(r.id, true)) {
+					t.nudge(r.id, conflictMessage(ident, pr.url));
+					fb.conflictSent = true;
+				}
+			} else if (pr.mergeable === "mergeable") {
+				fb.conflictSent = undefined; // re-arm: only a computed "mergeable" proves the conflict is gone
+			}
+
+			const baseSha = gpr.baseRefOid;
+			if (pr.behindBase && pr.mergeable !== "conflicting" && baseSha && fb.behindBaseSha !== baseSha && t.canNudge(r.id)) {
+				t.nudge(r.id, behindBaseMessage(ident, pr.baseBranch ?? "the base branch", pr.url));
+				fb.behindBaseSha = baseSha;
+			}
+		}
+
+		const patch: Pick<SessionRecord, "pr" | "prFeedback"> = {};
+		if (prKey(pr) !== prKey(r.pr)) patch.pr = pr;
+		if (JSON.stringify(fb) !== JSON.stringify(r.prFeedback ?? null)) patch.prFeedback = fb;
+		if (patch.pr || patch.prFeedback) t.updatePr(r.id, patch);
+	}
+
+	private async ciNudge(r: SessionRecord, gpr: GhPr, pr: PullRequestInfo, ident: string, fb: PrFeedbackState): Promise<void> {
+		const t = this.o.target;
+		const checks = failedChecks(gpr.statusCheckRollup);
+		if (!checks.length) return;
+		const probe = ciProbe(checks, pr.headSha);
+		if (probe === fb.ciProbe) return; // this exact failure was handled already
+		if ((fb.ciNudges ?? 0) >= CI_NUDGE_BUDGET) {
+			if (!fb.ciStuckReported) {
+				t.notifyOrchestrator({ kind: "stuck", from: r.id, name: r.name, text: ciStuckNote(ident, pr.url, checks), trigger: true });
+				fb.ciStuckReported = true;
+			}
+			fb.ciProbe = probe;
+			return;
+		}
+		if (!t.canNudge(r.id)) return; // held: re-evaluated on a later poll
+		const withLogs: CheckWithLog[] = [];
+		for (const c of checks) withLogs.push({ ...c, logTail: await this.o.gh.failedLogTail(t.repoRoot, c, LOG_TAIL_LINES) });
+		const sig = ciSignature(withLogs, pr.headSha);
+		fb.ciProbe = probe;
+		if (sig === fb.ciSig) return;
+		t.nudge(r.id, ciFailureMessage(ident, withLogs, pr.url));
+		fb.ciSig = sig;
+		fb.ciNudges = (fb.ciNudges ?? 0) + 1;
+	}
+}

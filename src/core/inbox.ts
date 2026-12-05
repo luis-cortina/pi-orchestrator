@@ -9,7 +9,8 @@
  */
 import type { ReportKind } from "../types.ts";
 
-export type InboxKind = ReportKind | "message" | "idle";
+/** "pr": PR feedback-loop notices (PR seen, CI green, merged / closed). */
+export type InboxKind = ReportKind | "message" | "idle" | "pr";
 
 export interface InboxEntry {
 	kind: InboxKind;

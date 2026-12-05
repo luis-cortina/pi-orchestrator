@@ -43,6 +43,18 @@ export function reportText(theme: UiTheme, rec: SessionRecord): string {
 	return theme.fg(color, REPORT[r.kind] ?? r.kind);
 }
 
+/** Compact PR + CI marker, e.g. "#12✓", "#12✗", "#12…", "#12⚠" (conflict), "#12 merged"; "" without a PR. */
+export function prText(theme: UiTheme, rec: SessionRecord): string {
+	const pr = rec.pr;
+	if (!pr) return "";
+	if (pr.state === "merged") return theme.fg("success", `#${pr.number} merged`);
+	if (pr.state === "closed") return theme.fg("dim", `#${pr.number} closed`);
+	const ci =
+		pr.ci === "passing" ? theme.fg("success", "✓") : pr.ci === "failing" ? theme.fg("error", "✗") : pr.ci === "pending" ? theme.fg("muted", "…") : "";
+	const conflict = pr.mergeable === "conflicting" ? theme.fg("warning", "⚠") : "";
+	return theme.fg("accent", `#${pr.number}`) + ci + conflict;
+}
+
 export function workerCount(n: number): string {
 	return `${n} worker${n === 1 ? "" : "s"}`;
 }

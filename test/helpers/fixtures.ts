@@ -113,14 +113,14 @@ export interface Harness {
 	cleanup: () => void;
 }
 
-export async function harness(): Promise<Harness> {
-	const t = tempRepo();
+export async function harness(opts: { publishDefault?: () => Promise<boolean>; at?: { repo: string; home: string; cleanup: () => void }; host?: FakeHost } = {}): Promise<Harness> {
+	const t = opts.at ?? tempRepo();
 	const registry = new Registry(t.repo, t.home);
-	const host = new FakeHost();
+	const host = opts.host ?? new FakeHost();
 	const delivered: Harness["delivered"] = [];
 	const orch = { idle: true };
 	const inbox = new Inbox({ isIdle: () => orch.idle, deliver: (text, entries, trigger) => delivered.push({ text, entries, trigger }) });
 	const { workerTools } = await import("../../src/core/tools.ts");
-	const m: Manager = new Manager({ registry, host, inbox, workerTools: (id) => workerTools(m, id), defaultModel: () => "test/model" });
+	const m: Manager = new Manager({ registry, host, inbox, workerTools: (id) => workerTools(m, id), defaultModel: () => "test/model", publishDefault: opts.publishDefault });
 	return { m, host, registry, delivered, orch, repo: t.repo, home: t.home, cleanup: t.cleanup };
 }

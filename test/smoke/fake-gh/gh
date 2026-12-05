@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fake GitHub CLI for the smoke test (never talks to GitHub). See fake-gh.mjs.
+exec node "$(dirname "$0")/fake-gh.mjs" "$@"

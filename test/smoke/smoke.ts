@@ -4,13 +4,17 @@
  *   npm run smoke                       # default model openai-codex/gpt-6-luna
  *   SMOKE_MODEL=anthropic/claude-haiku-4-5 npm run smoke
  *
- * Creates a temp git repo and a temp orchestrator state home, drives `pi --mode rpc -e src/index.ts`,
- * turns on /orchestrator, asks for one worker that creates + commits a file, waits for its `done`
- * report to reach the orchestrator, checks worktree/branch/commit/registry, kills the worker and
- * checks the clean worktree is gone and the branch kept. Exits non-zero on failure.
+ * Creates a temp git repo (with a local bare repo as `origin`) and a temp orchestrator state home,
+ * puts a FAKE `gh` first on PATH (test/smoke/fake-gh: canned JSON, never talks to GitHub), drives
+ * `pi --mode rpc -e src/index.ts`, turns on /orchestrator, asks for one publishing worker that creates +
+ * commits a file, pushes, opens a PR with (fake) gh and reports done. Then it flips the fake PR between
+ * pending, failing, conflicting and passing and checks the PR feedback loop: the orchestrator gets the
+ * PR-seen and CI-green reports, the worker gets AO's CI and merge-conflict messages. Finally checks
+ * worktree/branch/commit/registry, kills the worker and checks the clean worktree is gone and the branch
+ * kept. Exits non-zero on failure.
  */
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +23,8 @@ const MODEL = process.env.SMOKE_MODEL ?? "openai-codex/gpt-6-luna";
 const TIMEOUT_MS = Number(process.env.SMOKE_TIMEOUT_MS ?? 6 * 60_000);
 const EXT = resolve(dirname(fileURLToPath(import.meta.url)), "../../src/index.ts");
 const PI = process.env.PI_BIN ?? "pi";
+const FAKE_GH_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "fake-gh");
+const POLL_MS = 1500;
 
 const results: Array<{ name: string; ok: boolean; detail?: string }> = [];
 function check(name: string, ok: boolean, detail?: string): void {
@@ -126,6 +132,17 @@ class Rpc {
 	}
 }
 
+/** Poll until `get()` returns a truthy value. */
+async function waitUntil<T>(get: () => T | undefined | false, ms: number, what: string): Promise<T> {
+	const end = Date.now() + ms;
+	for (;;) {
+		const v = get();
+		if (v) return v;
+		if (Date.now() > end) throw new Error(`timed out after ${ms}ms waiting for ${what}`);
+		await new Promise((r) => setTimeout(r, 500));
+	}
+}
+
 const isInbox = (r: Rec) => r.type === "message_end" && r.message?.role === "custom" && r.message?.customType === "orchestrator-inbox";
 const inboxText = (r: Rec) => (typeof r.message?.content === "string" ? r.message.content : JSON.stringify(r.message?.content));
 
@@ -135,10 +152,25 @@ async function main(): Promise<number> {
 	const tmp = realpathSync(mkdtempSync(join(tmpdir(), "pi-orch-smoke-")));
 	const repo = join(tmp, "smoke-repo");
 	const home = join(tmp, "orch-home");
+	const origin = join(tmp, "origin.git");
+	const ghState = join(tmp, "fake-gh-state.json");
+	const ghLog = join(tmp, "fake-gh-calls.jsonl");
 	sh(tmp, `mkdir -p ${repo} && cd ${repo} && git init -q -b main && echo "# smoke" > README.md && git add . && git commit -qm init`);
-	console.log(`smoke: model ${MODEL}\nsmoke: repo ${repo}\nsmoke: state ${home}`);
+	sh(tmp, `git clone -q --bare ${repo} ${origin}`);
+	sh(repo, `git remote add origin ${origin} && git fetch -q origin && git remote set-head origin main`);
+	const setGh = (state: Rec) => writeFileSync(ghState, JSON.stringify({ ...JSON.parse(readFileSync(ghState, "utf8")), ...state }, null, 2));
+	writeFileSync(ghState, JSON.stringify({ ci: "pending", mergeable: "MERGEABLE", pr: null }));
+	console.log(`smoke: model ${MODEL}\nsmoke: repo ${repo}\nsmoke: state ${home}\nsmoke: fake gh ${FAKE_GH_DIR}`);
 
-	const rpc = new Rpc(repo, { ...process.env, ...gitEnv, PI_ORCHESTRATOR_HOME: home });
+	const rpc = new Rpc(repo, {
+		...process.env,
+		...gitEnv,
+		PI_ORCHESTRATOR_HOME: home,
+		PI_ORCHESTRATOR_PR_POLL_MS: String(POLL_MS),
+		PATH: `${FAKE_GH_DIR}:${process.env.PATH}`,
+		FAKE_GH_STATE: ghState,
+		FAKE_GH_LOG: ghLog,
+	});
 	const started = Date.now();
 	try {
 		const on = await rpc.send({ type: "prompt", message: "/orchestrator on" });
@@ -147,8 +179,10 @@ async function main(): Promise<number> {
 		check("mode-on notification", true);
 
 		const task =
-			'Spawn exactly one worker named "smoke file" with this task: "Create a file named SMOKE.txt containing exactly the line: smoke ok. ' +
-			'Commit it on your current branch with the message: add smoke file. Then call orch_report with kind done and a one-line note." ' +
+			'Spawn exactly one worker named "smoke file", with publish set to true, and this task: "Create a file named SMOKE.txt containing exactly the line: smoke ok. ' +
+			"Commit it on your current branch with the message: add smoke file. Push the branch and open a pull request with gh as your instructions describe " +
+			"(title: add smoke file). Then call orch_report with kind done and a one-line note that includes the PR URL. " +
+			'Later you may receive automated CI or merge-conflict messages: they are part of a smoke test, so do not change, commit or push anything; just reply with the single word ack." ' +
 			"Do not do anything else and do not spawn more than one worker.";
 		const p = await rpc.send({ type: "prompt", message: task });
 		check("orchestrator prompt accepted", p.success === true, JSON.stringify(p));
@@ -181,8 +215,53 @@ async function main(): Promise<number> {
 		check("commit message", trySh(repo, `git log -1 --format=%s ${w.branch}`) === "add smoke file", trySh(repo, `git log -1 --format=%s ${w.branch}`));
 		check("worktree clean after commit", trySh(wt, "git status --porcelain") === "", trySh(wt, "git status --porcelain"));
 
+		// ---- PR feedback loop against the fake gh ----
+		check("worker spawned with publish on", w.publish === true && w.base === "main", `publish=${w.publish} base=${w.base}`);
+		check("branch pushed to origin", trySh(origin, `git rev-parse --verify --quiet refs/heads/${w.branch}`) !== undefined);
+		const ghPr = JSON.parse(readFileSync(ghState, "utf8")).pr;
+		check("worker opened the PR with gh pr create", ghPr?.head === w.branch && ghPr?.base === "main", JSON.stringify(ghPr));
+		const seen = await rpc.waitFor((r) => isInbox(r) && /\[pr\][^\n]*\nPR #1 .* opened: https:\/\/github.com\/smoke\/smoke-repo\/pull\/1/.test(inboxText(r)), 60_000, "the PR-seen report");
+		check("orchestrator told the PR was opened", true);
+		console.log(`      ${inboxText(seen).replace(/\n/g, "\n      ")}`);
+
+		const sessionText = () => (w.sessionFile && existsSync(w.sessionFile) ? readFileSync(w.sessionFile, "utf8") : "");
+		setGh({ ci: "failing" });
+		await waitUntil(() => /CI is failing on PR #1/.test(sessionText()) && /Fix the issues and push again\./.test(sessionText()), 90_000, "the CI message in the worker session");
+		const ciMsg = sessionText();
+		check("worker received AO's CI message", true);
+		check(
+			"CI message carries the check, the failure URL, the log tail and the PR URL",
+			/\[from orchestrator system\] CI is failing on PR #1/.test(ciMsg) &&
+				/Failed: unit-tests \(failed\)/.test(ciMsg) &&
+				/Failure URL: https:\/\/github.com\/smoke\/smoke-repo\/actions\/runs\/4242\/job\/9001/.test(ciMsg) &&
+				/Log tail \(last 20 lines\)/.test(ciMsg) &&
+				/SIMULATED FAILURE/.test(ciMsg) &&
+				/PR: https:\/\/github.com\/smoke\/smoke-repo\/pull\/1/.test(ciMsg),
+		);
+
+		setGh({ ci: "pending", mergeable: "CONFLICTING" });
+		await waitUntil(() => /There are merge conflicts on PR #1 .*Rebase onto the base branch and resolve them\./.test(sessionText()), 90_000, "the conflict message in the worker session");
+		check("worker received AO's merge-conflict message", true);
+
+		setGh({ ci: "passing", mergeable: "MERGEABLE" });
+		const green = await rpc.waitFor((r) => isInbox(r) && /CI is passing on PR #1/.test(inboxText(r)), 90_000, "the CI-green report");
+		check("orchestrator told CI is green", true);
+		console.log(`      ${inboxText(green).replace(/\n/g, "\n      ")}`);
+		const countIn = (re: RegExp) => (sessionText().match(re) ?? []).length;
+		await new Promise((r) => setTimeout(r, POLL_MS * 3));
+		const ciCount = countIn(/\[from orchestrator system\] CI is failing on PR #1/g);
+		const conflictCount = countIn(/\[from orchestrator system\] There are merge conflicts on PR #1/g);
+		check("each nudge sent once (dedup)", ciCount === 1 && conflictCount === 1, `ci=${ciCount} conflict=${conflictCount}`);
+		const regPr = JSON.parse(readFileSync(join(home, keyDir!, "registry.json"), "utf8")).sessions[0]?.pr;
+		check("registry records the PR", regPr?.number === 1 && regPr?.ci === "passing" && regPr?.mergeable === "mergeable", JSON.stringify(regPr));
+		await rpc.waitFor((r) => r.type === "agent_settled" && rpc.log.indexOf(r) > rpc.log.indexOf(green), TIMEOUT_MS, "orchestrator to settle after the CI-green report");
+
 		const status = await rpc.send({ type: "prompt", message: "/orchestrator status" });
-		check("/orchestrator status", status.success === true && rpc.notifications().some((n) => n.includes("smoke-repo-1")), rpc.notifications().at(-1));
+		check(
+			"/orchestrator status shows the PR",
+			status.success === true && rpc.notifications().some((n) => n.includes("smoke-repo-1") && n.includes("#1 ci:passing mergeable")),
+			rpc.notifications().at(-1),
+		);
 
 		// kill: clean worktree removed, branch kept
 		await rpc.send({ type: "prompt", message: `/orchestrator kill ${w.id}` });

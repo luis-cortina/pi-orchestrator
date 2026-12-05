@@ -74,3 +74,14 @@ export async function removeWorktree(root: string, path: string): Promise<void> 
 export async function deleteBranch(root: string, branch: string): Promise<void> {
 	await git(root, ["branch", "-D", "--", branch]);
 }
+
+/** Has `branch` been pushed to origin (per the remote-tracking ref a push updates)? */
+export async function remoteBranchExists(root: string, branch: string): Promise<boolean> {
+	return (await tryGit(root, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`])) !== undefined;
+}
+
+/** Does origin point at GitHub? */
+export async function hasGitHubOrigin(root: string): Promise<boolean> {
+	const url = await tryGit(root, ["remote", "get-url", "origin"]);
+	return !!url && /(^|[@/.])github\.com[:/]/i.test(url);
+}
