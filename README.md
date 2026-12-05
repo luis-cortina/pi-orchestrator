@@ -41,7 +41,13 @@ While the mode is on:
 - worker reports and messages arrive in the main session as an "orchestrator inbox" message.
 
 The mode is per pi session and survives `/reload` and `pi -c`. Workers that were running when pi exited
-come back as `exited` and can be restored. Only one pi process can be the orchestrator of a repository.
+come back as `exited` and can be restored.
+
+Only one pi process can be the orchestrator of a repository. Turning the mode on, or any command that
+changes workers (spawn, send, kill, restore, rename, cleanup), claims the repository and fails with
+`another pi process (pid N) is the orchestrator` while another live pi holds it. Ownership is decided on
+`registry.json` as it is on disk, and a process that does not own the repository never writes it. The
+claim is kept while this process still runs workers, even after `/orchestrator off`, and released on exit.
 
 ### Orchestrator tools
 

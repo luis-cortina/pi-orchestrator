@@ -24,6 +24,13 @@ interface ModeState {
 	savedTools?: string[];
 }
 
+/** Split off the first argument (honouring quotes) and return it with the untouched remainder. */
+export function firstArg(input: string): [string, string] {
+	const m = /^\s*(?:"([^"]*)"|'([^']*)'|(\S+))/.exec(input);
+	if (!m) return ["", ""];
+	return [m[1] ?? m[2] ?? m[3], input.slice(m[0].length).replace(/^\s+/, "")];
+}
+
 /** Split command args, honouring "double" and 'single' quotes. */
 export function splitArgs(input: string): string[] {
 	const out: string[] = [];
@@ -37,10 +44,11 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 	let ctxRef: ExtensionContext | undefined;
 	let mode: ModeState = { active: false };
 	let orchestratorIdle = true;
+	let unavailable = "orchestrator unavailable: pi is not running inside a git repository";
 
 	const manager = () => {
 		const m = facade.current;
-		if (!m) throw new Error("orchestrator unavailable: pi is not running inside a git repository");
+		if (!m) throw new Error(unavailable);
 		return m;
 	};
 
@@ -56,8 +64,7 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 	const activate = (ctx: ExtensionContext): string => {
 		const m = manager();
 		if (m.active) return "orchestrator mode is already on";
-		const other = m.registry.claim(ctx.sessionManager.getSessionFile());
-		if (other) throw new Error(`another pi process (pid ${other}) is already the orchestrator for this repository`);
+		m.claim(ctx.sessionManager.getSessionFile());
 		const available = new Set(pi.getAllTools().map((t) => t.name));
 		if (!mode.savedTools) mode.savedTools = pi.getActiveTools().filter((t) => !(ORCHESTRATOR_TOOL_NAMES as readonly string[]).includes(t));
 		pi.setActiveTools([...READ_ONLY_TOOLS.filter((t) => available.has(t)), ...ORCHESTRATOR_TOOL_NAMES]);
@@ -71,7 +78,8 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 		if (mode.savedTools) pi.setActiveTools(mode.savedTools);
 		mode = { active: false };
 		m?.setActive(false);
-		m?.registry.release();
+		// keep the claim while workers still run here, so no other pi process can take them over
+		if (m && !m.hasRunningWorkers()) m.registry.release();
 		return "orchestrator mode off; previous tools restored (workers keep running)";
 	};
 
@@ -80,7 +88,12 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 		orchestratorIdle = true;
 		let m: Manager | undefined;
 		try {
-			const root = await repoRoot(ctx.cwd);
+			let root: string;
+			try {
+				root = await repoRoot(ctx.cwd);
+			} catch {
+				throw new Error("orchestrator unavailable: pi is not running inside a git repository");
+			}
 			const registry = new Registry(root);
 			const inbox = new Inbox({
 				isIdle: () => orchestratorIdle,
@@ -96,8 +109,10 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 				defaultModel: () => (ctxRef?.model ? `${ctxRef.model.provider}/${ctxRef.model.id}` : undefined),
 			});
 			m = mgr;
-		} catch {
-			m = undefined; // not a git repository: the mode is unavailable
+		} catch (err) {
+			m = undefined; // not a git repository, or an unreadable registry: the mode is unavailable
+			unavailable = (err as Error).message;
+			if (!unavailable.startsWith("orchestrator unavailable")) unavailable = `orchestrator unavailable: ${unavailable}`;
 		}
 		facade.attach(m);
 
@@ -122,7 +137,7 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 		const m = facade.current;
 		if (m) {
 			await m.shutdown();
-			if (m.active) m.registry.release();
+			m.registry.release();
 		}
 		facade.attach(undefined);
 		ctxRef = undefined;
@@ -183,16 +198,16 @@ export default function orchestratorExtension(pi: ExtensionAPI): void {
 						say(`orchestrator ${m.active ? "on" : "off"} · ${m.orchestratorId}\n${formatTable(m.list({ includeTerminated: rest[0] === "all" }))}`);
 						break;
 					case "spawn": {
-						const [name, ...prompt] = rest;
-						if (!name || !prompt.length) throw new Error('usage: /orchestrator spawn "<name>" <prompt>');
-						const r = await m.spawn({ name, prompt: prompt.join(" ") });
+						const [name, prompt] = firstArg(firstArg(args)[1]);
+						if (!name || !prompt.trim()) throw new Error('usage: /orchestrator spawn "<name>" <prompt>');
+						const r = await m.spawn({ name, prompt });
 						say(`spawned ${r.id} "${r.name}" on ${r.branch}`);
 						break;
 					}
 					case "send": {
-						const [id, ...msg] = rest;
-						if (!id || !msg.length) throw new Error("usage: /orchestrator send <id> <message>");
-						await m.sendFromUser(id, msg.join(" "));
+						const [id, msg] = firstArg(firstArg(args)[1]);
+						if (!id || !msg.trim()) throw new Error("usage: /orchestrator send <id> <message>");
+						await m.sendFromUser(id, msg);
 						say(`sent to ${id}`);
 						break;
 					}

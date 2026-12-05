@@ -42,6 +42,8 @@ export interface WorkerHandle {
 }
 
 export interface SessionHost {
+	/** Throw if the model cannot be used (checked before any worktree is created). */
+	checkModel?(model: string): Promise<void>;
 	start(opts: StartOptions, onEvent: (e: WorkerEvent) => void): Promise<WorkerHandle>;
 }
 
@@ -84,6 +86,10 @@ export class SdkSessionHost implements SessionHost {
 		const model = this.ctx()?.modelRegistry.find(provider, id) ?? runtime.getModel(provider, id);
 		if (!model) throw new Error(`unknown model "${spec}"`);
 		return { model, runtime };
+	}
+
+	async checkModel(model: string): Promise<void> {
+		await this.resolveModel(model);
 	}
 
 	async start(opts: StartOptions, onEvent: (e: WorkerEvent) => void): Promise<WorkerHandle> {

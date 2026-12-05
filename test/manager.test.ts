@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { Registry } from "../src/core/registry.ts";
 import { branchExists, worktreeExists } from "../src/core/worktree.ts";
 import { harness, sh } from "./helpers/fixtures.ts";
 
@@ -258,13 +259,81 @@ test("rename, unread counter, markViewed, change events, byIndex", async () => {
 	}
 });
 
-test("spawn failure leaves an exited record and surfaces the error", async () => {
+test("spawn: a host start failure rolls back worktree, new branch and slot", async () => {
 	const h = await harness();
 	try {
 		h.host.failNext = true;
 		await assert.rejects(h.m.spawn({ name: "a", prompt: "t" }), /boom/);
-		assert.equal(h.m.get("my-project-1")?.status, "exited");
-		assert.match(h.m.transcript("my-project-1")[0].text, /failed to start: boom/);
+		const r = h.m.get("my-project-1")!;
+		assert.deepEqual([r.status, r.index], ["terminated", 0]);
+		assert.equal(worktreeExists(r.worktreePath), false, "worktree removed");
+		assert.equal(await branchExists(h.repo, r.branch), false, "branch this spawn created is deleted");
+		assert.deepEqual(h.m.list(), [], "no slot occupied");
+		const next = await h.m.spawn({ name: "b", prompt: "t" });
+		assert.equal(next.index, 1);
+
+		// an existing branch is never deleted by the rollback
+		sh(h.repo, "git branch keep-me");
+		h.host.failNext = true;
+		await assert.rejects(h.m.spawn({ name: "c", prompt: "t", branch: "keep-me" }), /boom/);
+		assert.ok(await branchExists(h.repo, "keep-me"));
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("spawn: a bad model or a ref starting with '-' fails before anything is created", async () => {
+	const h = await harness();
+	try {
+		h.host.badModels.add("nope/model");
+		await assert.rejects(h.m.spawn({ name: "a", prompt: "t", model: "nope/model" }), /unknown model/);
+		await assert.rejects(h.m.spawn({ name: "a", prompt: "t", branch: "--force" }), /must not start with "-"/);
+		await assert.rejects(h.m.spawn({ name: "a", prompt: "t", base: "-q" }), /must not start with "-"/);
+		assert.equal(h.host.starts.length, 0);
+		assert.deepEqual(h.m.list({ includeTerminated: true }), []);
+		assert.equal(sh(h.repo, "git worktree list").split("\n").length, 1);
+		assert.equal((await h.m.spawn({ name: "a", prompt: "t" })).id, "my-project-1", "no ids were consumed");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("restore: a start failure leaves the record as it was", async () => {
+	const h = await harness();
+	try {
+		const a = await h.m.spawn({ name: "a", prompt: "t" });
+		await h.m.kill(a.id);
+		h.host.failNext = true;
+		await assert.rejects(h.m.restore(a.id), /boom/);
+		const r = h.m.get(a.id)!;
+		assert.deepEqual([r.status, r.index], ["terminated", 0]);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("mutations are refused while another live pi process owns the repo", async () => {
+	const h = await harness();
+	try {
+		const a = await h.m.spawn({ name: "a", prompt: "t" });
+		const dead = await h.m.spawn({ name: "d", prompt: "t" });
+		await h.m.kill(dead.id);
+		assert.ok(h.registry.isOwner(), "spawning claims the repo");
+		h.registry.release();
+		const other = new Registry(h.repo, h.home, { pid: 1 });
+		assert.equal(other.claim(), undefined);
+		const refused = /another pi process \(pid 1\) is the orchestrator/;
+		await assert.rejects(h.m.spawn({ name: "b", prompt: "t" }), refused);
+		await assert.rejects(h.m.sendFromUser(a.id, "hi"), refused);
+		await assert.rejects(h.m.send(h.m.orchestratorId, a.id, "hi"), refused);
+		await assert.rejects(h.m.kill(a.id), refused);
+		await assert.rejects(h.m.restore(dead.id), refused);
+		assert.throws(() => h.m.rename(a.id, "x"), refused);
+		await assert.rejects(h.m.cleanup(), refused);
+		assert.ok(worktreeExists(a.worktreePath));
+		other.release();
+		await h.m.kill(a.id);
+		assert.ok(h.registry.isOwner());
 	} finally {
 		h.cleanup();
 	}

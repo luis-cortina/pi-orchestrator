@@ -69,3 +69,8 @@ export async function removeWorktree(root: string, path: string): Promise<void> 
 	if (worktreeExists(path)) await git(root, ["worktree", "remove", path]);
 	await tryGit(root, ["worktree", "prune"]);
 }
+
+/** Delete a branch (used only to roll back a branch this extension just created). */
+export async function deleteBranch(root: string, branch: string): Promise<void> {
+	await git(root, ["branch", "-D", "--", branch]);
+}

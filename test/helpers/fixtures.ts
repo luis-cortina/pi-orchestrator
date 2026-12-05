@@ -79,7 +79,11 @@ export class FakeHost implements SessionHost {
 	handles = new Map<string, FakeHandle>();
 	starts: StartOptions[] = [];
 	failNext = false;
+	badModels = new Set<string>();
 	history: WorkerEvent[] = [];
+	async checkModel(model: string): Promise<void> {
+		if (this.badModels.has(model)) throw new Error(`unknown model "${model}"`);
+	}
 	async start(opts: StartOptions, onEvent: (e: WorkerEvent) => void): Promise<WorkerHandle> {
 		this.starts.push(opts);
 		if (this.failNext) {

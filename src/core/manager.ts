@@ -94,6 +94,7 @@ export class Manager implements Orchestrator {
 	}
 
 	async sendFromUser(id: string, text: string): Promise<void> {
+		this.ensureOwner();
 		this.deliver(id, text, "user");
 	}
 
@@ -103,20 +104,40 @@ export class Manager implements Orchestrator {
 
 	markViewed(id: string): void {
 		const r = this.get(id);
-		if (r?.unread) this.d.registry.update(id, { unread: 0 });
+		if (r?.unread) this.d.registry.update(id, { unread: 0 }, { lazy: true });
 	}
 
 	// ---- lifecycle ----------------------------------------------------------------------------
 
+	/** Claim (or confirm) this process as the repo's orchestrator; throws if another live pi process is. */
+	claim(sessionFile?: string): void {
+		const other = this.d.registry.claim(sessionFile);
+		if (other !== undefined) throw new Error(`another pi process (pid ${other}) is the orchestrator for this repository`);
+	}
+
+	private ensureOwner(): void {
+		if (!this.d.registry.isOwner()) this.claim();
+	}
+
+	/** Does this process run any worker session right now? */
+	hasRunningWorkers(): boolean {
+		return [...this.workers.values()].some((w) => w.handle);
+	}
+
 	async spawn(opts: SpawnOptions): Promise<SessionRecord> {
 		const name = validateName(opts.name);
 		if (!opts.prompt?.trim()) throw new Error("prompt is required");
+		for (const [key, v] of [["branch", opts.branch], ["base", opts.base]] as const)
+			if (v !== undefined && (!v.trim() || v.startsWith("-"))) throw new Error(`${key} must be a ref name and must not start with "-"`);
 		const model = opts.model ?? this.d.defaultModel();
 		if (!model) throw new Error("no model: pass model or select one in pi first");
+		this.ensureOwner();
+		await this.d.host.checkModel?.(model); // fail before anything is created
 		const reg = this.d.registry;
 		const id = reg.nextId();
 		const branch = opts.branch ?? `orch/${id}`;
 		const worktreePath = reg.worktreePath(id);
+		const newBranch = !(await wt.branchExists(reg.repoRoot, branch));
 		await wt.createWorktree(reg.repoRoot, worktreePath, branch, opts.base);
 		const now = Date.now();
 		reg.add({
@@ -134,7 +155,18 @@ export class Manager implements Orchestrator {
 			createdAt: now,
 			unread: 0,
 		});
-		await this.startSession(id);
+		try {
+			await this.startSession(id);
+		} catch (err) {
+			// roll back: the session never ran, so the worktree is clean and a new branch has no work
+			const kept = await this.keepReason(reg.get(id)!);
+			if (!kept) {
+				await wt.removeWorktree(reg.repoRoot, worktreePath).catch(() => {});
+				if (newBranch) await wt.deleteBranch(reg.repoRoot, branch).catch(() => {});
+			}
+			reg.update(id, { terminated: true, activity: "exited", index: 0 });
+			throw err;
+		}
 		this.deliver(id, opts.prompt, "orchestrator");
 		return reg.get(id)!;
 	}
@@ -151,6 +183,7 @@ export class Manager implements Orchestrator {
 			return;
 		}
 		if (to === from) throw new Error("cannot send a message to yourself");
+		this.ensureOwner();
 		this.deliver(to, `[from ${from}] ${message}`, from === this.orchestratorId ? "orchestrator" : "peer");
 	}
 
@@ -170,6 +203,7 @@ export class Manager implements Orchestrator {
 
 	async kill(id: string): Promise<{ worktreePreserved: boolean; reason?: string }> {
 		const r = this.mustGet(id);
+		this.ensureOwner();
 		await this.stopSession(id);
 		let worktreePreserved = false;
 		let reason: string | undefined;
@@ -188,7 +222,10 @@ export class Manager implements Orchestrator {
 	async restore(id: string): Promise<SessionRecord> {
 		const r = this.mustGet(id);
 		if (this.workers.get(id)?.handle) throw new Error(`${id} is already running`);
+		this.ensureOwner();
+		await this.d.host.checkModel?.(r.model);
 		const reg = this.d.registry;
+		const before = { terminated: r.terminated, activity: r.activity, index: r.index, sessionFile: r.sessionFile };
 		if (!wt.worktreeExists(r.worktreePath)) {
 			if (!(await wt.branchExists(reg.repoRoot, r.branch))) throw new Error(`branch ${r.branch} no longer exists; cannot restore ${id}`);
 			await wt.createWorktree(reg.repoRoot, r.worktreePath, r.branch);
@@ -201,20 +238,28 @@ export class Manager implements Orchestrator {
 			lastActivityAt: Date.now(),
 			...(resume ? {} : { sessionFile: undefined }),
 		});
-		await this.startSession(id);
+		try {
+			await this.startSession(id);
+		} catch (err) {
+			reg.update(id, { ...before, activity: before.terminated ? "exited" : before.activity, index: before.terminated ? 0 : before.index });
+			throw err;
+		}
 		if (!resume) this.deliver(id, r.prompt, "orchestrator");
 		return reg.get(id)!;
 	}
 
 	rename(id: string, name: string): SessionRecord {
 		this.mustGet(id);
-		return this.d.registry.update(id, { name: validateName(name) });
+		const n = validateName(name);
+		this.ensureOwner();
+		return this.d.registry.update(id, { name: n });
 	}
 
 	/** Remove worktrees of terminated sessions; dirty or shared ones are skipped with a reason. */
 	async cleanup(dryRun = false): Promise<{ removed: string[]; skipped: Array<{ id: string; reason: string }> }> {
 		const removed: string[] = [];
 		const skipped: Array<{ id: string; reason: string }> = [];
+		if (!dryRun) this.ensureOwner();
 		for (const r of this.d.registry.all()) {
 			if (!r.terminated || !wt.worktreeExists(r.worktreePath)) continue;
 			const reason = await this.keepReason(r);
@@ -251,6 +296,7 @@ export class Manager implements Orchestrator {
 	/** Abort and dispose every worker; never removes worktrees. */
 	async shutdown(): Promise<void> {
 		await Promise.all([...this.workers.keys()].map((id) => this.stopSession(id)));
+		this.d.registry.flush();
 	}
 
 	// ---- internals ----------------------------------------------------------------------------
@@ -339,7 +385,7 @@ export class Manager implements Orchestrator {
 		if (live.transcript.apply(e)) {
 			this.emit({ type: "transcript", id });
 			const finished = e.type !== "assistant" || e.done;
-			if (finished && e.type !== "settled") reg.update(id, { unread: r.unread + 1, lastActivityAt: Date.now() });
+			if (finished && e.type !== "settled") reg.update(id, { unread: r.unread + 1, lastActivityAt: Date.now() }, { lazy: true });
 		}
 		switch (e.type) {
 			case "run_start":

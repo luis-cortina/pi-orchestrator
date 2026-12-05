@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { deriveStatus, idPrefix, projectKey, Registry, validateName } from "../src/core/registry.ts";
 import { tempRepo } from "./helpers/fixtures.ts";
@@ -50,18 +52,77 @@ test("id and slot allocation, persistence, exited on reload", () => {
 	}
 });
 
-test("one orchestrator per repo: claim refuses another live pid", () => {
+test("one orchestrator per repo: decided on disk, even for processes started earlier", () => {
+	const t = tempRepo();
+	try {
+		// both "processes" load the (empty) registry before either claims
+		const a = new Registry(t.repo, t.home, { pid: 1 }); // pid 1 always exists: plays another live pi
+		const b = new Registry(t.repo, t.home);
+		assert.equal(a.claim(), undefined);
+		assert.equal(b.claim(), 1, "b's stale in-memory view must not let it claim");
+		assert.equal(b.claim(undefined), 1, "equal (undefined) session files do not bypass the guard");
+		assert.equal(b.isOwner(), false);
+
+		// a hands out an id and records a session; b's stale writes cannot clobber them
+		const id1 = a.nextId();
+		a.add({ ...base, id: id1, index: 1, name: "a", activity: "active" });
+		b.add({ ...base, id: "stale", index: 1, name: "b", activity: "idle" });
+		const disk = JSON.parse(readFileSync(join(a.dir, "registry.json"), "utf8"));
+		assert.equal(disk.owner.pid, 1);
+		assert.deepEqual(disk.sessions.map((r: { id: string }) => r.id), [id1], "non-owner never writes");
+		assert.equal(b.nextId(), "my-project-2", "ids are allocated from the on-disk counter: no reuse");
+
+		// once the owner is gone, b can claim, and its save keeps what a wrote
+		a.release();
+		assert.equal(b.claim("s"), undefined);
+		b.update("stale", { name: "b2" });
+		const after = JSON.parse(readFileSync(join(a.dir, "registry.json"), "utf8"));
+		assert.deepEqual(after.sessions.map((r: { id: string }) => r.id).sort(), [id1, "stale"].sort());
+		assert.ok(after.counter >= 2);
+		assert.equal(b.claim("s"), undefined, "re-claim by the owner is fine");
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("a dead owner's claim is replaced", () => {
+	const t = tempRepo();
+	try {
+		const dead = new Registry(t.repo, t.home, { pid: 999999 });
+		assert.equal(dead.claim(), undefined);
+		const live = new Registry(t.repo, t.home);
+		assert.equal(live.claim(), undefined);
+		assert.ok(live.isOwner());
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("corrupt registry.json is reported as such", () => {
 	const t = tempRepo();
 	try {
 		const r = new Registry(t.repo, t.home);
-		assert.equal(r.claim("s1"), undefined);
-		// pretend a different, live process owns it (pid 1 always exists)
-		(r as unknown as { owner: unknown }).owner = { pid: 1, sessionFile: "other" };
-		assert.equal(r.claim("s1"), 1);
-		(r as unknown as { owner: unknown }).owner = { pid: 999999, sessionFile: "other" };
-		assert.equal(r.claim("s1"), undefined, "dead owner is replaced");
-		r.release();
-		assert.equal(new Registry(t.repo, t.home).claim("s2"), undefined);
+		r.save();
+		writeFileSync(join(r.dir, "registry.json"), "{ not json");
+		assert.throws(() => new Registry(t.repo, t.home), /cannot read .*registry\.json.*Fix or remove/);
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("lazy updates are debounced until flush", () => {
+	const t = tempRepo();
+	try {
+		const r = new Registry(t.repo, t.home);
+		r.add({ ...base, id: "x-1", index: 1, name: "a", activity: "idle" });
+		let notified = 0;
+		r.onChange(() => notified++);
+		r.update("x-1", { unread: 5 }, { lazy: true });
+		assert.equal(notified, 1, "listeners still hear about it at once");
+		const read = () => JSON.parse(readFileSync(join(r.dir, "registry.json"), "utf8")).sessions[0].unread;
+		assert.equal(read(), 0);
+		r.flush();
+		assert.equal(read(), 5);
 	} finally {
 		t.cleanup();
 	}

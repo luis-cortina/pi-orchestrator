@@ -9,6 +9,7 @@ import { basename, join, resolve } from "node:path";
 import type { Activity, DisplayStatus, SessionRecord } from "../types.ts";
 
 export const NAME_MAX = 100;
+const SAVE_DEBOUNCE_MS = 500;
 
 /** Root of all orchestrator state. PI_ORCHESTRATOR_HOME overrides it (tests, smoke). */
 export function orchestratorHome(): string {
@@ -69,11 +70,16 @@ export class Registry {
 	private owner: RegistryFile["owner"];
 	private records = new Map<string, SessionRecord>();
 	private listeners = new Set<(id?: string) => void>();
+	private saveTimer: ReturnType<typeof setTimeout> | undefined;
 
 	readonly repoRoot: string;
 
-	constructor(repoRoot: string, home = orchestratorHome()) {
+	/** This process's pid (overridable so tests can play a second pi process). */
+	readonly pid: number;
+
+	constructor(repoRoot: string, home = orchestratorHome(), opts?: { pid?: number }) {
 		this.repoRoot = repoRoot;
+		this.pid = opts?.pid ?? process.pid;
 		this.dir = join(home, projectKey(repoRoot));
 		this.file = join(this.dir, "registry.json");
 		this.prefix = idPrefix(repoRoot);
@@ -92,10 +98,19 @@ export class Registry {
 		return `${this.prefix}-orchestrator`;
 	}
 
+	private readDisk(): RegistryFile | undefined {
+		if (!existsSync(this.file)) return undefined;
+		try {
+			return JSON.parse(readFileSync(this.file, "utf8")) as RegistryFile;
+		} catch (err) {
+			throw new Error(`cannot read ${this.file}: ${(err as Error).message}. Fix or remove the file.`);
+		}
+	}
+
 	/** Load from disk. Sessions that were live when the previous process ended come back as exited. */
 	private load(): void {
-		if (!existsSync(this.file)) return;
-		const data = JSON.parse(readFileSync(this.file, "utf8")) as RegistryFile;
+		const data = this.readDisk();
+		if (!data) return;
 		this.counter = data.counter ?? 0;
 		this.owner = data.owner;
 		for (const r of data.sessions ?? []) {
@@ -105,31 +120,56 @@ export class Registry {
 		}
 	}
 
+	/** Pid of another live pi process that owns this repo's orchestrator, read from disk. */
+	private otherOwner(disk = this.readDisk()): number | undefined {
+		const o = disk?.owner;
+		return o && o.pid !== this.pid && pidAlive(o.pid) ? o.pid : undefined;
+	}
+
+	/**
+	 * Persist. Re-reads the file first: the id counter never goes backwards and records this process
+	 * has not seen are kept. A process that does not own the registry while another live process
+	 * does never writes (its in-memory view may be stale).
+	 */
 	save(): void {
+		const disk = this.readDisk();
+		if (this.otherOwner(disk) !== undefined) return;
+		this.write(disk, disk ? disk.owner : this.owner);
+	}
+
+	private write(disk: RegistryFile | undefined, owner: RegistryFile["owner"]): void {
+		if (disk) {
+			this.counter = Math.max(this.counter, disk.counter ?? 0);
+			for (const r of disk.sessions ?? []) if (!this.records.has(r.id)) this.records.set(r.id, r);
+		}
+		this.owner = owner;
 		mkdirSync(this.dir, { recursive: true });
-		const data: RegistryFile = { version: 1, counter: this.counter, owner: this.owner, sessions: [...this.records.values()] };
+		const data: RegistryFile = { version: 1, counter: this.counter, owner, sessions: [...this.records.values()] };
 		const tmp = `${this.file}.${process.pid}.tmp`;
 		writeFileSync(tmp, JSON.stringify(data, null, 2));
 		renameSync(tmp, this.file);
 	}
 
 	/**
-	 * Claim the orchestrator role for this repo. Fails if another live pi process holds it.
-	 * Returns undefined on success, or the pid of the other owner.
+	 * Claim the orchestrator role for this repo, deciding on what is on disk now.
+	 * Returns undefined on success, or the pid of another live pi process that holds it.
 	 */
 	claim(sessionFile?: string): number | undefined {
-		const other = this.owner;
-		if (other && other.pid !== process.pid && pidAlive(other.pid) && other.sessionFile !== sessionFile) return other.pid;
-		this.owner = { pid: process.pid, sessionFile };
-		this.save();
+		const disk = this.readDisk();
+		const other = this.otherOwner(disk);
+		if (other !== undefined) return other;
+		this.write(disk, { pid: this.pid, sessionFile });
 		return undefined;
 	}
 
+	/** Does this process hold the claim (per the file on disk)? */
+	isOwner(): boolean {
+		return this.readDisk()?.owner?.pid === this.pid;
+	}
+
 	release(): void {
-		if (this.owner?.pid === process.pid) {
-			this.owner = undefined;
-			this.save();
-		}
+		const disk = this.readDisk();
+		if (disk?.owner?.pid === this.pid) this.write(disk, undefined);
 	}
 
 	onChange(listener: (id?: string) => void): () => void {
@@ -138,12 +178,12 @@ export class Registry {
 	}
 
 	private changed(id?: string): void {
-		this.save();
+		this.flush();
 		for (const l of this.listeners) l(id);
 	}
 
 	nextId(): string {
-		this.counter += 1;
+		this.counter = Math.max(this.counter, this.readDisk()?.counter ?? 0) + 1;
 		return `${this.prefix}-${this.counter}`;
 	}
 
@@ -177,14 +217,28 @@ export class Registry {
 		return r;
 	}
 
-	/** Patch a record; status is re-derived. Returns the updated record. */
-	update(id: string, patch: Partial<SessionRecord>): SessionRecord {
+	/**
+	 * Patch a record; status is re-derived. Returns the updated record.
+	 * lazy: debounce the disk write (for chatty fields such as the unread counter).
+	 */
+	update(id: string, patch: Partial<SessionRecord>, opts?: { lazy?: boolean }): SessionRecord {
 		const r = this.records.get(id);
 		if (!r) throw new Error(`unknown session ${id}`);
 		Object.assign(r, patch);
 		r.status = deriveStatus(r);
-		this.changed(id);
+		if (opts?.lazy) {
+			this.saveTimer ??= setTimeout(() => this.flush(), SAVE_DEBOUNCE_MS);
+			this.saveTimer.unref?.();
+			for (const l of this.listeners) l(id);
+		} else this.changed(id);
 		return r;
+	}
+
+	/** Write any debounced change now. */
+	flush(): void {
+		if (this.saveTimer) clearTimeout(this.saveTimer);
+		this.saveTimer = undefined;
+		this.save();
 	}
 
 	setActivity(id: string, activity: Activity): SessionRecord {
