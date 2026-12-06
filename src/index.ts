@@ -4,8 +4,9 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { OrchestratorFacade } from "./core/facade.ts";
+import { ChatStore } from "./core/chats.ts";
 import { DurableSessionHost } from "./core/durable-host.ts";
+import { OrchestratorFacade } from "./core/facade.ts";
 import { SdkSessionHost } from "./core/host.ts";
 import { CliGhClient, type GhClient } from "./core/gh.ts";
 import { Inbox, type InboxEntry } from "./core/inbox.ts";
@@ -16,6 +17,8 @@ import { Registry } from "./core/registry.ts";
 import { formatTable, ORCHESTRATOR_TOOL_NAMES, orchestratorTools, workerTools } from "./core/tools.ts";
 import type { WorkerRuntime } from "./types.ts";
 import { hasGitHubOrigin, repoRoot } from "./core/worktree.ts";
+import { HANDOFF_MESSAGE, OrchestratorChat } from "./orchestrator-chat.ts";
+import { historyTool } from "./history-tool.ts";
 import { mountUi } from "./ui/index.ts";
 
 const MODE_ENTRY = "orchestrator-mode";
@@ -80,6 +83,8 @@ async function durableModels(ctx: ExtensionContext | undefined): Promise<unknown
 export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): void {
 	const facade = new OrchestratorFacade();
 	let durableHost: DurableSessionHost | undefined;
+	/** Orchestrator chats and their mirror (SQLite); opened with the manager in session_start. */
+	let chatStore: ChatStore | undefined;
 	const gh = opts.gh ?? new CliGhClient();
 	/** PR feedback loop; created in session_start, runs only while the mode is on (never in the factory). */
 	let prObserver: PrObserver | undefined;
@@ -95,6 +100,27 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 	};
 
 	for (const t of orchestratorTools(manager)) pi.registerTool({ ...t, defaultActive: false });
+	pi.registerTool({ ...historyTool(() => chatStore), defaultActive: false });
+
+	const notify = (text: string, level: "info" | "warning" | "error") => {
+		try {
+			if (ctxRef?.hasUI) return ctxRef.ui.notify(text, level);
+		} catch {}
+		console.error(text);
+	};
+	const orchChat = new OrchestratorChat({
+		pi,
+		store: () => chatStore,
+		active: () => !!facade.current?.active,
+		rolloverAt: () => facade.current?.rolloverAt ?? 70,
+		facts: () => {
+			const m = facade.current;
+			return m ? `Orchestrator id: ${m.orchestratorId}. Current workers (from the registry):\n${formatTable(m.list())}` : "";
+		},
+		modeEntry: () => ({ customType: MODE_ENTRY, data: { ...mode, active: true } }),
+		notice: notify,
+		ownSwitch: (on) => facade.current?.markOwnSwitch(on),
+	});
 
 	pi.registerMessageRenderer<{ entries: InboxEntry[] }>(INBOX_MESSAGE, (message, _opts, theme) => {
 		const body = typeof message.content === "string" ? message.content : "";
@@ -132,7 +158,9 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		m.setActive(true);
 		prObserver?.start();
 		startAutoRestore(m);
-		return `orchestrator mode on (${m.orchestratorId}); ${m.list().length} worker(s)`;
+		orchChat.attach(ctx);
+		const chat = orchChat.current;
+		return `orchestrator mode on (${m.orchestratorId}); ${m.list().length} worker(s)${chat ? `; chat #${chat.id}` : ""}`;
 	};
 
 	const deactivate = (): string => {
@@ -140,6 +168,8 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		if (mode.savedTools) pi.setActiveTools(mode.savedTools);
 		mode = { active: false };
 		prObserver?.stop();
+		orchChat.clearActivation();
+		orchChat.detach();
 		m?.setActive(false);
 		// keep the claim while workers still run here, so no other pi process can take them over
 		if (m && !m.hasRunningWorkers()) m.registry.release();
@@ -160,6 +190,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 				throw new Error("orchestrator unavailable: pi is not running inside a git repository");
 			}
 			const registry = new Registry(root);
+			chatStore = new ChatStore(registry.dir);
 			const inbox = new Inbox({
 				isIdle: () => orchestratorIdle,
 				deliver: (text, entries, trigger) =>
@@ -213,6 +244,8 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 			});
 		} catch (err) {
 			m = undefined; // not a git repository, or an unreadable registry: the mode is unavailable
+			chatStore?.close();
+			chatStore = undefined;
 			unavailable = (err as Error).message;
 			if (!unavailable.startsWith("orchestrator unavailable")) unavailable = `orchestrator unavailable: ${unavailable}`;
 		}
@@ -223,10 +256,17 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type === "custom" && entry.customType === MODE_ENTRY) mode = { ...(entry.data as ModeState) };
 		}
+		// /orchestrator switched here to continue this chat: the mode comes on even if it was left off. The
+		// flag is consumed on every start of the chat, so it never fires later (after an /orchestrator off)
+		const switchedOn = orchChat.takeActivation(ctx) && !mode.active && !!m;
+		if (switchedOn) mode.active = true;
 		if (mode.active && m) {
 			mode.active = false;
 			try {
-				activate(ctx);
+				const on = activate(ctx);
+				// the session's own mode entry said off: record it on, so a reload keeps it on
+				if (switchedOn) persistMode();
+				if (ctx.hasUI) ctx.ui.notify(on, "info");
 			} catch (err) {
 				if (mode.savedTools) pi.setActiveTools(mode.savedTools);
 				mode = { active: false };
@@ -247,6 +287,9 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 			m.registry.release();
 		}
 		durableHost = undefined;
+		orchChat.detach();
+		chatStore?.close();
+		chatStore = undefined;
 		facade.attach(undefined);
 		ctxRef = undefined;
 	});
@@ -273,30 +316,65 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		ctxRef = ctx;
 		orchestratorIdle = true;
 		facade.current?.inboxSettled();
+		// in the background: writing a handoff note is a model call
+		orchChat.settled(ctx).catch((err: Error) => notify(`orchestrator: rollover check failed: ${err.message}`, "warning"));
+	});
+
+	// every orchestrator message goes to the chat mirror (SQLite) while the mode is on
+	pi.on("message_end", async (event) => {
+		orchChat.mirror(event.message as never);
+	});
+
+	// pi's compaction (automatic or /compact) becomes a rollover: the handoff note is the summary
+	pi.on("session_before_compact", async (event, ctx) => {
+		ctxRef = ctx;
+		return orchChat.beforeCompact(event, ctx);
 	});
 
 	pi.registerCommand("orchestrator", {
-		description: "Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config",
+		description: "Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover",
 		getArgumentCompletions: (prefix) => {
-			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup", "config"];
+			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup", "config", "rollover"];
 			const items = subs.filter((s) => s.startsWith(prefix.trim())).map((s) => ({ value: s, label: s }));
 			return items.length ? items : null;
 		},
 		handler: async (args, ctx) => {
 			ctxRef = ctx;
 			const say = (text: string, level: "info" | "warning" | "error" = "info") => {
-				if (ctx.hasUI) ctx.ui.notify(text, level);
-				else console.log(text);
+				// after a session switch (rollover, latest chat) this context is stale: the new session's is in ctxRef
+				const target = ctxRef && ctxRef !== ctx ? ctxRef : ctx;
+				try {
+					if (target.hasUI) return target.ui.notify(text, level);
+				} catch {}
+				console.log(text);
+			};
+			/** `/orchestrator` and `on`: continue in the latest orchestrator chat when this one is not it. */
+			/** Set when this command replaced the session: the old pi / ctx are stale from then on. */
+			let replaced = false;
+			const toLatest = async (): Promise<boolean> => {
+				// ownership first: a second pi process must not land on the session the owner is using
+				manager().claim(ctx.sessionManager.getSessionFile());
+				const moved = await orchChat.switchToLatest(ctx);
+				if (moved) {
+					replaced = true;
+					say(moved);
+				}
+				return !!moved;
 			};
 			const [sub = "", ...rest] = splitArgs(args);
 			try {
 				const m = manager();
 				switch (sub) {
 					case "":
-						say(m.active ? deactivate() : activate(ctx));
+						if (m.active) say(deactivate());
+						else if (!(await toLatest())) say(activate(ctx));
 						break;
 					case "on":
-						say(activate(ctx));
+						if (!(await toLatest())) say(activate(ctx));
+						break;
+					case "rollover":
+						replaced = true;
+						say(await orchChat.rollover(ctx));
 						break;
 					case "off":
 						say(m.active ? deactivate() : "orchestrator mode is already off");
@@ -377,7 +455,8 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					default:
 						throw new Error(`unknown sub-command "${sub}"`);
 				}
-				if (["", "on", "off"].includes(sub)) persistMode();
+				// the new session got its mode entry when it was created (or already has it)
+				if (["", "on", "off"].includes(sub) && !replaced) persistMode();
 			} catch (err) {
 				say((err as Error).message, "error");
 			}

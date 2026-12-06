@@ -6,7 +6,7 @@
  */
 
 /** Minimal shape of a pi-ai message we read (user / assistant / toolResult). */
-interface Msg {
+export interface Msg {
 	role: string;
 	content?: unknown;
 	toolName?: string;
@@ -15,7 +15,8 @@ interface Msg {
 
 const TOOL_RESULT_MAX = 1500;
 
-function textOf(content: unknown): string {
+/** Plain text of a message's content (text blocks, tool calls as `[tool call name(args)]`). */
+export function textOf(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
 	return content
@@ -110,4 +111,22 @@ export function handoffRequest(transcript: string, extra?: string): string {
 /** First message of a worker's new context. */
 export function workerHandoffMessage(note: string, rollover: number): string {
 	return `[from orchestrator system] Your context window filled up, so your conversation was rolled over (rollover ${rollover}). The previous context is kept in the orchestrator's store and is not visible to you. Here is the handoff note written from it; continue the task from here (check \`git status\` and \`git log\` first):\n\n${note}`;
+}
+
+/**
+ * First message of a new orchestrator chat: where the old chat lives and how to look things up in it,
+ * then the handoff note.
+ */
+export function orchestratorHandoffMessage(note: string, old: { chatId: number; sessionFile: string; storeFile: string }, newChatId: number): string {
+	return [
+		`[orchestrator system] This is orchestrator chat #${newChatId}. It continues chat #${old.chatId}, whose context window filled up. Chat #${old.chatId} is kept unchanged, nothing was deleted:`,
+		`- pi session file: ${old.sessionFile} (open it with /resume to read it)`,
+		`- every message of it is mirrored in ${old.storeFile} (chat #${old.chatId})`,
+		`Use the orch_history tool to look things up in old chats: action "list" lists the chats, "search" finds text (e.g. a worker id, a PR number, a decision), "read" reads a chat's messages in order.`,
+		"Workers, their branches and PRs are unchanged; orch_list shows their current state.",
+		"",
+		"Handoff note written from the previous chat:",
+		"",
+		note,
+	].join("\n");
 }

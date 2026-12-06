@@ -28,7 +28,7 @@ export interface SessionReport {
  */
 export interface InterruptedState {
 	at: number;
-	/** session_shutdown reason ("reload" | "quit" | "new" | "resume" | "fork"), or "host_exited". */
+	/** session_shutdown reason ("reload" | "quit" | "new" | "resume" | "fork"), "host_exited", or "chat_switch" (the orchestrator's own rollover / latest-chat switch). */
 	reason: string;
 	/** It was running a turn or had queued messages when it was stopped. */
 	midTurn: boolean;
@@ -145,10 +145,10 @@ export interface SessionRecord {
 	context?: ContextUsage;
 }
 
-/** How full a session's context window is. */
 /** A chat within this many percentage points of rolloverAt is shown (and noticed) as close to it. */
 export const CONTEXT_WARN_POINTS = 10;
 
+/** How full a session's context window is. */
 export interface ContextUsage {
 	tokens: number;
 	/** The model's context window in tokens. */

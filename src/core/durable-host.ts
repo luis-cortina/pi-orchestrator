@@ -399,6 +399,8 @@ class DurableHandle implements WorkerHandle {
 	/** Messages sent while a rollover is being written: submitted after the reset. */
 	private held: string[] = [];
 	private rollAbort: AbortController | undefined;
+	/** A finished note whose reset was deferred, and the newest entry it covers. */
+	private keptNote: { note: string; upTo: number } | undefined;
 	private disposed = false;
 	private readonly onEvent: (e: WorkerEvent) => void;
 	private readonly conv: Conversation;
@@ -449,6 +451,10 @@ class DurableHandle implements WorkerHandle {
 			this.emitContext(this.lastContext);
 			this.apply(first, true);
 			for (const v of pending.splice(0)) this.apply(v, false);
+			// re-attached idle past the threshold with no reset after the last answer: the rollover that
+			// settle should have started never ran (it was cut off by a dispose, e.g. a reload or the
+			// orchestrator's own chat switch). Run it now instead of waiting for a settle that may not come.
+			if (!this.run && this.lastContext?.kind === "pi.assistant") void this.maybeRollover(this.lastContext);
 		}, 0);
 		this.watch.start(async (call) => {
 			if (call.kind !== "value") return;
@@ -496,7 +502,7 @@ class DurableHandle implements WorkerHandle {
 			if (failure && failure.reason !== "aborted") this.onEvent({ type: "error", message: `run ended without an answer: ${failure.reason}${failure.detail ? ` (${failure.detail})` : ""}` });
 			const aborted = failure?.reason === "aborted";
 			this.onEvent({ type: "settled", aborted });
-			if (!aborted && !failure) void this.maybeRollover(v);
+			if (!aborted && !failure) void this.maybeRollover([...v.entries].reverse().find((e) => e.kind === "pi.assistant") ?? this.lastContext);
 		}
 	}
 
@@ -584,10 +590,13 @@ class DurableHandle implements WorkerHandle {
 		return this.lastText;
 	}
 
-	/** At the end of a run: past the threshold, write a handoff note and reset the conversation to it. */
-	private async maybeRollover(v: ConversationView): Promise<void> {
-		const last = [...v.entries].reverse().find((e) => e.kind === "pi.assistant");
-		const msg = (last?.model ?? [])[0] as AnyMsg | undefined;
+	/**
+	 * At the end of a run (or when re-attached idle): past the threshold, write a handoff note and reset
+	 * the conversation to it. `last` is the newest answer; a reset after it means it was rolled over.
+	 */
+	private async maybeRollover(last: EntryRecord | undefined): Promise<void> {
+		if (last?.kind !== "pi.assistant") return;
+		const msg = (last.model ?? [])[0] as AnyMsg | undefined;
 		const tokens = usageTokens(msg);
 		const threshold = rolloverThreshold(
 			this.model?.contextWindow,
@@ -603,6 +612,17 @@ class DurableHandle implements WorkerHandle {
 		this.onEvent({ type: "notice", text: `context at ${tokens} tokens: writing a handoff note and rolling over` });
 		try {
 			const view = await this.conv.context(ctx);
+			const upTo = Math.max(0, ...view.entries.map((e) => e.id as number));
+			const kept = this.keptNote;
+			if (kept) {
+				// a note written before a deferral: reuse it, with what happened since as a verbatim transcript
+				const since = view.entries.flatMap((e, i) => ((e.id as number) > kept.upTo ? view.contributions[i] : []));
+				const tail = serializeTranscript(since as AnyMsg[], 60_000);
+				const note = tail ? `${kept.note}\n\n## Since this note was written (transcript)\n\n${tail}` : kept.note;
+				if (await this.placeReset(note)) this.keptNote = undefined;
+				else this.keptNote = { note, upTo };
+				return;
+			}
 			const transcript = serializeTranscript(view.messages as AnyMsg[]);
 			const answer = await this.models.completeSimple(
 				this.model,
@@ -621,14 +641,8 @@ class DurableHandle implements WorkerHandle {
 			if (signal.aborted || this.disposed) return;
 			const note = textOf(answer?.content).trim();
 			if (!note || answer?.stopReason === "error" || answer?.stopReason === "aborted") throw new Error(answer?.errorMessage || "empty handoff note");
-			// a run that started while the note was written must not be ended by the reset
-			if (this.hasWork() || (await this.busyInStore())) {
-				this.onEvent({ type: "notice", text: "rollover deferred: the worker got new work while the handoff note was written" });
-				return;
-			}
-			const n = this.resets + 1;
-			await this.conv.reset(workerHandoffMessage(note, n), ctx);
-			this.onEvent({ type: "rollover", count: n, note });
+			// a run that started while the note was written must not be ended by the reset: keep the note
+			if (!(await this.placeReset(note))) this.keptNote = { note, upTo };
 		} catch (err) {
 			if (signal.aborted || this.disposed) return;
 			this.onEvent({ type: "notice", text: `rollover failed, keeping the current context: ${(err as Error).message}` });
@@ -639,6 +653,18 @@ class DurableHandle implements WorkerHandle {
 			// after a dispose the manager took the held messages out (takeHeld) before detaching
 			if (!this.disposed) for (const t of this.held.splice(0)) this.send(t);
 		}
+	}
+
+	/** Reset to the note unless new work arrived; false = deferred to the next settle. */
+	private async placeReset(note: string): Promise<boolean> {
+		if (this.hasWork() || (await this.busyInStore())) {
+			this.onEvent({ type: "notice", text: "rollover deferred: the worker has new work; the handoff note is kept for the next settle" });
+			return false;
+		}
+		const n = this.resets + 1;
+		await this.conv.reset(workerHandoffMessage(note, n), ctx);
+		this.onEvent({ type: "rollover", count: n, note });
+		return true;
 	}
 
 	/** Work this handle knows of: a run, a submit in flight, queued input. */

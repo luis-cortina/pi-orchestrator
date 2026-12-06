@@ -29,7 +29,6 @@ async function until<T>(fn: () => T | undefined | false, ms: number, what: strin
 	}
 }
 
-const orphanPids = () => (trySh("/", `pgrep -f '^${SLEEP}$' || pgrep -f '${SLEEP}' || true`) ?? "").split("\n").filter(Boolean).map(Number);
 
 async function main(): Promise<number> {
 	const tmp = realpathSync(mkdtempSync(join(tmpdir(), "pi-orch-durable-smoke-")));
@@ -51,6 +50,28 @@ async function main(): Promise<number> {
 	const worker = (): Rec | undefined => registry().sessions[0];
 	const store = () => storeText(stateDir(home, "smoke-repo"));
 
+	const children = () => {
+		const d = stateDir(home, "smoke-repo");
+		return (d && trySh("/", `cat '${join(d, "durable-children.json")}' 2>/dev/null`)) || "(none)";
+	};
+	// the step-1 sleep of THIS run: a `sleep 47` in a process group this run's pi recorded (a global pgrep
+	// also finds other runs' sleeps, or the leftover of a previous run, and then pi is killed too early)
+	const groups = new Set<number>();
+	const recorded = (): number[] => {
+		try {
+			const pids = (JSON.parse(children()) as Array<{ pid: number }>).map((r) => r.pid).filter((p) => Number.isInteger(p) && p > 1);
+			for (const p of pids) groups.add(p);
+			return pids;
+		} catch {
+			return [];
+		}
+	};
+	const sleepsIn = (pgids: Iterable<number>) =>
+		[...pgids].flatMap((g) => (trySh("/", `pgrep -g ${g} -f '${SLEEP}' || true`) ?? "").split("\n").filter(Boolean).map(Number));
+	const orphanPids = () => sleepsIn(recorded());
+	const ps = (pids: number[]) => (pids.length ? trySh("/", `ps -o pid=,pgid=,etime=,command= -p ${pids.join(",")} 2>&1`) : "") || "(no such process)";
+	let childrenAtKill = "";
+	let psAtKill = "";
 	let rpc = new Rpc(repo, env, { sessionArgs: ["--session-dir", sessions] });
 	const started = Date.now();
 	const orchIdle = (r: Rpc) => r.log.filter((x) => x.type === "agent_start").length === r.log.filter((x) => x.type === "agent_settled").length;
@@ -75,6 +96,8 @@ async function main(): Promise<number> {
 		check("worker runs on the durable runtime", before.runtime === "durable" && typeof before.durableConversationId === "number" && !before.sessionFile, JSON.stringify(before));
 		check("mid-turn in step 1 when pi is killed", before.status === "working" && !trySh(repo, `test -e ${before.worktreePath}/ONE.txt && echo yes`));
 		const orphans = orphanPids();
+		childrenAtKill = children();
+		psAtKill = ps(orphans);
 
 		rpc.proc.kill("SIGKILL");
 		await new Promise((r) => rpc.proc.on("exit", r));
@@ -114,11 +137,24 @@ async function main(): Promise<number> {
 		check("the worker answers in its new context", true);
 	} catch (err) {
 		check("scenario completed", false, (err as Error).message);
+		// enough to tell a flake (provider, timing) from a bug
 		const tail = rpc.log.slice(-15).map((r) => JSON.stringify(r).slice(0, 300));
-		console.log(`--- last rpc records ---\n${tail.join("\n")}\n--- stderr ---\n${rpc.stderr.slice(-2000)}`);
+		console.log(
+			[
+				`--- error ---\n${(err as Error).stack ?? err}`,
+				`--- elapsed ${Math.round((Date.now() - started) / 1000)}s; pi ${rpc.proc.exitCode === null ? "running" : `exited ${rpc.proc.exitCode}`} ---`,
+				`--- notifications ---\n${rpc.notifications().join("\n")}`,
+				`--- durable-children.json at the kill ---\n${childrenAtKill || "(not reached)"}\n--- ps of the orphans at the kill ---\n${psAtKill || "(not reached)"}`,
+				`--- durable-children.json now ---\n${children()}\n--- ps of this run's '${SLEEP}' now ---\n${ps(orphanPids())}\n--- every '${SLEEP}' on the machine ---\n${trySh("/", `pgrep -lf '${SLEEP}' || true`) || "(none)"}`,
+				`--- registry worker ---\n${JSON.stringify(worker())}`,
+				`--- last rpc records ---\n${tail.join("\n")}`,
+				`--- stderr ---\n${rpc.stderr.slice(-4000)}`,
+			].join("\n"),
+		);
 	} finally {
 		await rpc.close();
-		for (const pid of orphanPids()) trySh("/", `kill -9 ${pid}`);
+		recorded();
+		for (const g of groups) trySh("/", `kill -9 -${g} 2>/dev/null`);
 		trySh(repo, "git worktree list --porcelain | sed -n 's/^worktree //p' | tail -n +2 | xargs -I{} git worktree remove --force {}");
 		rmSync(tmp, { recursive: true, force: true });
 	}

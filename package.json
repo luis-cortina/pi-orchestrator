@@ -13,9 +13,10 @@
   "scripts": {
     "test": "node --test --test-reporter=spec 'test/**/*.test.ts'",
     "typecheck": "tsc --noEmit",
-    "smoke": "node test/smoke/smoke.ts && node test/smoke/restore.ts && node test/smoke/durable.ts",
+    "smoke": "node test/smoke/smoke.ts && node test/smoke/restore.ts && node test/smoke/durable.ts && node test/smoke/orchestrator-chat.ts",
     "smoke:restore": "node test/smoke/restore.ts",
-    "smoke:durable": "node test/smoke/durable.ts"
+    "smoke:durable": "node test/smoke/durable.ts",
+    "smoke:chat": "node test/smoke/orchestrator-chat.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.8.0"

@@ -265,3 +265,25 @@ test("durable: a failed restore stops the run the store resumed and keeps its qu
 		h.cleanup();
 	}
 });
+
+test("own chat switch: workers come back in the new chat even with autoRestore off", async () => {
+	for (const own of [true, false]) {
+		const h = await durableHarness();
+		try {
+			const w = await h.m.spawn({ name: "d", prompt: "task" });
+			h.m.setAutoRestore(false);
+			if (own) h.m.markOwnSwitch(true); // a rollover / latest-chat switch is about to replace the session
+			await h.m.shutdown("new");
+			assert.equal(h.m.get(w.id)!.interrupted?.reason, own ? "chat_switch" : "new");
+			const next = await durableHarness(h);
+			const summary = await next.m.autoRestore();
+			if (own) {
+				assert.deepEqual(summary?.continuing, [w.id], "restored after our own switch");
+				assert.match(summary!.text, /after orchestrator chat switch/);
+				assert.equal(next.m.admitDurable(w.durableConversationId!), "run");
+			} else assert.equal(summary, undefined, "a user's session switch with autoRestore off: left stopped");
+		} finally {
+			h.cleanup();
+		}
+	}
+});
