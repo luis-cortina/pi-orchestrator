@@ -3,12 +3,12 @@
  * Implements the Orchestrator facade the UI consumes. Knows nothing about pi's UI.
  */
 import { existsSync } from "node:fs";
-import type { InterruptedState, Orchestrator, OrchestratorChange, QueuedMessage, ReportKind, SessionRecord, TranscriptItem } from "../types.ts";
+import type { InterruptedState, Orchestrator, OrchestratorChange, QueuedMessage, ReportKind, SessionRecord, TranscriptItem, WorkerRuntime } from "../types.ts";
 import type { SessionHost, StartOptions, WorkerEvent, WorkerHandle } from "./host.ts";
 import type { Inbox, InboxEntry } from "./inbox.ts";
 import type { PrObserverTarget } from "./pr-observer.ts";
 import { continuationMessage, interruptionCause, workerPrompt } from "./prompts.ts";
-import { type Registry, validateName } from "./registry.ts";
+import { type Registry, ROLLOVER_MAX, ROLLOVER_MIN, ROLLOVER_WARN_POINTS, validateName } from "./registry.ts";
 import { Transcript, truncate } from "./transcript.ts";
 import * as wt from "./worktree.ts";
 
@@ -44,6 +44,17 @@ export interface ManagerDeps {
 	restoreStaggerMs?: number;
 	/** Publishing default for new workers: GitHub origin + authenticated gh. Default false. */
 	publishDefault?: () => Promise<boolean>;
+	/**
+	 * Durable runtime host (pi-durable over SQLite). Workers whose record says "durable" run on it;
+	 * absent = every worker runs on `host` (classic).
+	 */
+	durableHost?: SessionHost & {
+		unavailable?(): Promise<string | undefined>;
+		/** Stop the durable work of a worker that has no live handle; returns what was queued for it. */
+		release?(conversationId: number): Promise<string[]>;
+	};
+	/** A notice for the human (e.g. the durable runtime is unavailable and a worker falls back). */
+	notice?: (text: string, level: "info" | "warning" | "error") => void;
 }
 
 /** Outcome of one automatic restore pass. */
@@ -77,6 +88,8 @@ interface Live {
 	outbox: Sent[];
 	/** Mirror of the worker session's pending queue (from pi's queue_update), in delivery order. */
 	queued: Sent[];
+	/** The near-rollover warning was shown for the current context (re-armed when usage drops). */
+	warned?: boolean;
 }
 
 export class Manager implements Orchestrator, PrObserverTarget {
@@ -85,6 +98,8 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	private listeners = new Set<(e: OrchestratorChange) => void>();
 	/** Workers whose (auto or manual) restore is in progress. */
 	private restoringIds = new Set<string>();
+	/** Workers being killed: their durable work must not resume if the store opens meanwhile. */
+	private killing = new Set<string>();
 	private restoring: Promise<AutoRestoreSummary | undefined> | undefined;
 	/** shutdown() started: no new restores; pending stagger pauses end now. */
 	private closing = false;
@@ -196,7 +211,8 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		const model = opts.model ?? this.d.defaultModel();
 		if (!model) throw new Error("no model: pass model or select one in pi first");
 		this.ensureOwner();
-		await this.d.host.checkModel?.(model); // fail before anything is created
+		const runtime = await this.spawnRuntime();
+		await this.hostFor(runtime).checkModel?.(model); // fail before anything is created
 		const reg = this.d.registry;
 		const id = reg.nextId();
 		const branch = opts.branch ?? `orch/${id}`;
@@ -222,6 +238,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			unread: 0,
 			base: await wt.prBaseFor(reg.repoRoot, startPoint),
 			publish,
+			runtime,
 		});
 		try {
 			await this.startSession(id);
@@ -278,7 +295,15 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	async kill(id: string): Promise<{ worktreePreserved: boolean; reason?: string }> {
 		const r = this.mustGet(id);
 		this.ensureOwner();
-		await this.stopSession(id);
+		this.killing.add(id);
+		try {
+			await this.stopSession(id);
+			// detached durable worker (interrupted, restore failed, not restored yet): its run is still
+			// in the store, and would resume the next time the store opens
+			await this.releaseDurable(r);
+		} finally {
+			this.killing.delete(id);
+		}
 		let worktreePreserved = false;
 		let reason: string | undefined;
 		if (r.terminated) {
@@ -319,7 +344,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 
 	private async restoreByHand(r: SessionRecord): Promise<SessionRecord> {
 		const id = r.id;
-		await this.d.host.checkModel?.(r.model);
+		await this.hostFor(r.runtime).checkModel?.(r.model);
 		const reg = this.d.registry;
 		const interrupted = r.interrupted;
 		const before = { terminated: r.terminated, activity: r.activity, index: r.index, sessionFile: r.sessionFile, interrupted, restoreError: r.restoreError };
@@ -327,7 +352,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			if (!(await wt.branchExists(reg.repoRoot, r.branch))) throw new Error(`branch ${r.branch} no longer exists; cannot restore ${id}`);
 			await wt.createWorktree(reg.repoRoot, r.worktreePath, r.branch);
 		}
-		const resume = !!r.sessionFile && existsSync(r.sessionFile);
+		const resume = hasSession(r);
 		reg.update(id, {
 			terminated: false,
 			activity: "starting",
@@ -371,6 +396,57 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		});
 		this.restoring = run;
 		return run;
+	}
+
+	/**
+	 * When the durable store opens: may this conversation's unfinished work resume? Only for a worker
+	 * that runs here or is being (or will be automatically) restored; a killed or unknown worker's work
+	 * is dropped, and the rest is held until the worker is restored.
+	 */
+	admitDurable(conversationId: number): "run" | "hold" | "drop" {
+		const r = this.d.registry.all().find((x) => x.runtime === "durable" && x.durableConversationId === conversationId);
+		if (!r || r.terminated || this.killing.has(r.id)) return "drop";
+		if (this.workers.get(r.id)?.handle || this.restoringIds.has(r.id)) return "run";
+		if (r.interrupted && !r.restoreError && !r.interrupted.held && this.d.registry.settings.autoRestore && !this.closing) return "run";
+		return "hold";
+	}
+
+	/** Durable work stopped when the store opened: keep what was queued, so a restore re-delivers it. */
+	heldDurable(held: Array<{ conversationId: number; admission: "hold" | "drop"; hadRun: boolean; queued: string[] }>): void {
+		for (const h of held) {
+			if (h.admission !== "hold") continue;
+			const r = this.d.registry.all().find((x) => x.runtime === "durable" && x.durableConversationId === h.conversationId);
+			if (!r || r.terminated) continue;
+			this.keepHeld(r, h.queued, h.hadRun);
+		}
+	}
+
+	/** Mark a durable worker's stopped work as interrupted (held), with the withdrawn messages queued. */
+	private keepHeld(r: SessionRecord, wires: string[], hadRun: boolean, base?: InterruptedState): void {
+		const prev = base ?? r.interrupted;
+		const queued = wires.map((wire) => ({ ...wireMsg(wire, this.orchestratorId), wire }));
+		this.d.registry.update(r.id, {
+			interrupted: {
+				at: prev?.at ?? Date.now(),
+				reason: prev?.reason ?? "host_exited",
+				midTurn: hadRun || queued.length > 0 || !!prev?.midTurn,
+				queued: [...(prev?.queued ?? []), ...queued],
+				waitingInput: !!prev?.waitingInput,
+				held: true,
+			},
+		});
+	}
+
+	/** Stop a detached durable worker's work in the store (no live handle); returns the withdrawn messages. */
+	private async releaseDurable(r: SessionRecord): Promise<string[]> {
+		if (r.runtime !== "durable" || r.durableConversationId === undefined || this.workers.get(r.id)?.handle) return [];
+		if (!this.d.durableHost?.release) return [];
+		try {
+			return await this.d.durableHost.release(r.durableConversationId);
+		} catch (err) {
+			this.d.notice?.(`orchestrator: could not stop the durable run of ${r.id}: ${(err as Error).message}`, "warning");
+			return [];
+		}
 	}
 
 	/** Change the autoRestore setting (persisted with the registry). */
@@ -442,8 +518,10 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			const busy = h.isBusy();
 			let queued: InterruptedState["queued"] = [];
 			try {
-				// taken out (with who sent each) so nothing queued runs after the abort below
-				queued = this.takeQueuedWire(id);
+				// classic: taken out (with who sent each) so nothing queued runs after the abort below;
+				// durable: the queue stays in the store and is delivered when the run resumes, except
+				// messages held in memory during a rollover, which are kept here
+				queued = h.durable ? this.takeHeldWire(id) : this.takeQueuedWire(id);
 			} catch {}
 			const prev = r.interrupted; // set when a restore was cut short by this shutdown
 			reg.update(id, {
@@ -457,8 +535,44 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			});
 		}
 		reg.flush();
-		await Promise.all([...this.workers.keys()].map((id) => this.stopSession(id)));
+		// durable workers are detached, not aborted: their run goes on from the store next time
+		await Promise.all([...this.workers.keys()].map((id) => this.stopSession(id, { detach: true })));
 		reg.flush();
+	}
+
+	/** Runtime of a new worker: the setting, unless the durable runtime is unavailable here. */
+	private async spawnRuntime(): Promise<WorkerRuntime> {
+		const want = this.d.registry.settings.runtime ?? "durable";
+		if (want !== "durable" || !this.d.durableHost) return "classic";
+		const why = await this.d.durableHost.unavailable?.().catch((e: Error) => e.message);
+		if (!why) return "durable";
+		this.d.notice?.(`orchestrator: durable runtime unavailable (${why}); the worker runs on the classic runtime`, "warning");
+		return "classic";
+	}
+
+	/** Context percentage at which chats roll over (setting). */
+	get rolloverAt(): number {
+		return this.d.registry.settings.rolloverAt ?? 70;
+	}
+
+	/** Change the rollover point, in percent of the context window (persisted with the registry). */
+	setRolloverAt(percent: number): void {
+		if (!Number.isInteger(percent) || percent < ROLLOVER_MIN || percent > ROLLOVER_MAX)
+			throw new Error(`rolloverAt must be a whole percentage from ${ROLLOVER_MIN} to ${ROLLOVER_MAX}`);
+		this.ensureOwner();
+		this.d.registry.setSettings({ rolloverAt: percent });
+	}
+
+	/** Change the runtime of new workers (persisted with the registry). */
+	setRuntime(runtime: WorkerRuntime): void {
+		this.ensureOwner();
+		this.d.registry.setSettings({ runtime });
+	}
+
+	private hostFor(runtime: WorkerRuntime | undefined): SessionHost {
+		if (runtime !== "durable") return this.d.host;
+		if (!this.d.durableHost) throw new Error("this worker runs on the durable runtime, which is not available in this pi process");
+		return this.d.durableHost;
 	}
 
 	// ---- PR feedback loop (PrObserverTarget) ----------------------------------------------------
@@ -520,6 +634,9 @@ export class Manager implements Orchestrator, PrObserverTarget {
 					// keep what the interruption knew, so orch_restore continues the work; restoreError
 					// keeps it out of later automatic passes
 					reg.update(id, { activity: "exited", interrupted: intr, restoreError: error, lastActivityAt: Date.now() });
+					// a durable run the store already resumed must not go on headless: stop it, keep its queue
+					const released = await this.releaseDurable(r);
+					if (r.runtime === "durable") this.keepHeld(this.mustGet(id), released, false, intr);
 					summary.failed.push({ id, error });
 				} finally {
 					this.restoringIds.delete(id);
@@ -551,10 +668,10 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	private async restoreInterrupted(id: string, intr: InterruptedState): Promise<"continuing" | "idle" | "killed"> {
 		const r = this.mustGet(id);
 		const reg = this.d.registry;
-		await this.d.host.checkModel?.(r.model);
+		await this.hostFor(r.runtime).checkModel?.(r.model);
 		if (r.terminated) return "killed";
 		if (!wt.worktreeExists(r.worktreePath)) throw new Error(`worktree ${r.worktreePath} is missing`);
-		const resume = !!r.sessionFile && existsSync(r.sessionFile);
+		const resume = hasSession(r);
 		reg.update(id, { activity: "starting", lastActivityAt: Date.now(), restoreError: undefined, ...(resume ? {} : { sessionFile: undefined }) });
 		await this.startSession(id);
 		if (this.get(id)?.terminated) {
@@ -582,8 +699,13 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	/** After a restore: one continuation message (or the saved task when the session is gone), then what was queued. */
 	private continueWork(id: string, intr: InterruptedState, resumed: boolean): void {
 		const r = this.mustGet(id);
-		const first = resumed ? continuationMessage(intr.reason) : r.prompt;
-		this.deliver(id, first, "orchestrator", this.fromOrchestrator(first));
+		// durable: the store resumed the unfinished run by itself (no continuation message) and its queue
+		// never left the store; only a run that was held at open is continued like a classic one
+		const durableResumed = resumed && !!this.workers.get(id)?.handle?.durable && !intr.held;
+		if (!durableResumed) {
+			const first = resumed ? continuationMessage(intr.reason) : r.prompt;
+			this.deliver(id, first, "orchestrator", this.fromOrchestrator(first));
+		}
 		// re-queued in order, keeping who sent each one (the session view shows them as before)
 		// a PR-loop nudge goes back as "system": it was already counted against the CI budget when the
 		// observer first handed it over, and its idle note must not wake the orchestrator
@@ -596,6 +718,16 @@ export class Manager implements Orchestrator, PrObserverTarget {
 
 	private fromOrchestrator(text: string): QueuedMessage {
 		return { text, from: "orchestrator", fromId: this.orchestratorId, at: Date.now() };
+	}
+
+	/** A durable handle's rollover-held messages, with who sent each (from the outbox). */
+	private takeHeldWire(id: string): InterruptedState["queued"] {
+		const live = this.workers.get(id);
+		const wires = live?.handle?.takeHeld?.() ?? [];
+		return wires.map((wire) => {
+			const sent = live && (takeSent(live.outbox, wire) ?? takeSent(live.queued, wire));
+			return { ...(sent?.msg ?? wireMsg(wire, this.orchestratorId)), wire };
+		});
 	}
 
 	/** takeQueued, also returning each message as the worker received it (framed), for re-delivery. */
@@ -643,7 +775,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		const live: Live = { transcript: new Transcript(), reported: false, outbox: [], queued: [] };
 		this.workers.set(id, live);
 		try {
-			const handle = await this.d.host.start(
+			const handle = await this.hostFor(r.runtime).start(
 				{
 					id,
 					cwd: r.worktreePath,
@@ -660,6 +792,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 					tools: this.d.workerTools(id),
 					sessionDir: reg.sessionsDir,
 					sessionFile: r.sessionFile,
+					conversationId: r.durableConversationId,
 				},
 				(e) => this.onWorkerEvent(id, e),
 			);
@@ -667,7 +800,12 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			for (const e of handle.history) live.transcript.apply(e, r.lastActivityAt);
 			// close tool calls the reopened session never got a result for (an interrupted turn)
 			if (handle.history.length) live.transcript.apply({ type: "settled", aborted: false }, r.lastActivityAt);
-			reg.update(id, { activity: "idle", sessionFile: handle.sessionFile, lastActivityAt: Date.now() });
+			reg.update(id, {
+				activity: "idle",
+				sessionFile: handle.sessionFile,
+				...(handle.conversationId !== undefined ? { durableConversationId: handle.conversationId } : {}),
+				lastActivityAt: Date.now(),
+			});
 		} catch (err) {
 			live.transcript.apply({ type: "error", message: `failed to start: ${(err as Error).message}` });
 			reg.update(id, { activity: "exited" });
@@ -675,7 +813,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		}
 	}
 
-	private async stopSession(id: string): Promise<void> {
+	private async stopSession(id: string, opts?: { detach?: boolean }): Promise<void> {
 		const live = this.workers.get(id);
 		const handle = live?.handle;
 		if (!live || !handle) return;
@@ -683,7 +821,8 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		// a disposed session delivers nothing more: its queue goes with it
 		live.outbox = [];
 		this.setQueued(id, live, []);
-		await Promise.race([handle.abort().catch(() => {}), new Promise((res) => setTimeout(res, 3000))]);
+		if (!(opts?.detach && handle.durable))
+			await Promise.race([handle.abort().catch(() => {}), new Promise((res) => setTimeout(res, 3000))]);
 		handle.dispose();
 		const r = this.get(id);
 		if (r && !r.terminated) this.d.registry.update(id, { activity: "exited", lastActivityAt: Date.now() });
@@ -734,6 +873,21 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			if (finished && e.type !== "settled") reg.update(id, { unread: r.unread + 1, lastActivityAt: Date.now() }, { lazy: true });
 		}
 		switch (e.type) {
+			case "context": {
+				const percent = Math.min(100, Math.round((e.tokens / e.window) * 100));
+				reg.update(id, { context: { tokens: e.tokens, window: e.window, percent, at: Date.now() } }, { lazy: true });
+				const warnAt = this.rolloverAt - ROLLOVER_WARN_POINTS;
+				if (percent < warnAt) live.warned = false;
+				else if (!live.warned && percent < this.rolloverAt) {
+					live.warned = true;
+					const how = r.runtime === "durable" ? "rolls over to a handoff note" : "is compacted by pi";
+					this.d.notice?.(`${id} "${r.name}": context at ${percent}%; it ${how} at ${this.rolloverAt}%`, "info");
+				}
+				break;
+			}
+			case "rollover":
+				reg.update(id, { rollovers: e.count, lastActivityAt: Date.now() });
+				break;
 			case "run_start":
 				if (r.activity !== "waiting_input" && r.activity !== "active") reg.setActivity(id, "active");
 				break;
@@ -757,10 +911,25 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	}
 }
 
+/** Does the worker have a session to resume (a durable conversation, or a classic session file on disk)? */
+function hasSession(r: SessionRecord): boolean {
+	if (r.runtime === "durable") return r.durableConversationId !== undefined;
+	return !!r.sessionFile && existsSync(r.sessionFile);
+}
+
 /** Remove and return the first entry of `pool` carrying `wire`. */
 function takeSent(pool: Sent[], wire: string): Sent | undefined {
 	const i = pool.findIndex((s) => s.wire === wire);
 	return i === -1 ? undefined : pool.splice(i, 1)[0];
+}
+
+/** Who sent a message, guessed from its wire form (`[from <id>] ...`) when the outbox no longer knows. */
+function wireMsg(wire: string, orchestratorId: string): QueuedMessage {
+	const m = /^\[from ([^\]]+)\] ([\s\S]*)$/.exec(wire);
+	if (!m) return userMsg(wire);
+	if (m[1] === orchestratorId) return { text: m[2], from: "orchestrator", fromId: orchestratorId, at: Date.now() };
+	if (m[1] === "orchestrator system") return { text: wire, from: "orchestrator", fromId: orchestratorId, at: Date.now() };
+	return { text: m[2], from: "worker", fromId: m[1], at: Date.now() };
 }
 
 /** A queued text with no known sender (not sent through this manager). */

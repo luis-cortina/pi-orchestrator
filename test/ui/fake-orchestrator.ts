@@ -11,6 +11,7 @@ import type {
 
 export class FakeOrchestrator implements Orchestrator {
 	active = true;
+	rolloverAt: number | undefined = 70;
 	readonly sessions: SessionRecord[] = [];
 	readonly transcripts = new Map<string, TranscriptItem[]>();
 	/** Per-worker queue; a busy ("working") worker queues what the user sends instead of receiving it. */

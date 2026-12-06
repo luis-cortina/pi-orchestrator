@@ -16,7 +16,13 @@ export type WorkerEvent =
 	/** A prompt could not be delivered or the session failed. */
 	| { type: "error"; message: string }
 	/** The session's pending-message queue changed (pi's `queue_update`); texts in delivery order. */
-	| { type: "queue"; steering: readonly string[]; followUp: readonly string[] };
+	| { type: "queue"; steering: readonly string[]; followUp: readonly string[] }
+	/** Something the session view should show as a system line (e.g. a compaction). */
+	| { type: "notice"; text: string }
+	/** The worker's context was rolled over to a handoff note (durable runtime); old entries are kept. */
+	| { type: "rollover"; count: number; note: string }
+	/** Context window use after the latest model answer. */
+	| { type: "context"; tokens: number; window: number };
 
 export interface StartOptions {
 	id: string;
@@ -29,10 +35,19 @@ export interface StartOptions {
 	sessionDir: string;
 	/** Reopen this session file instead of creating a new one. */
 	sessionFile?: string;
+	/** Durable runtime: reattach this conversation instead of creating a new one. */
+	conversationId?: number;
 }
 
 export interface WorkerHandle {
 	readonly sessionFile: string | undefined;
+	/**
+	 * Durable runtime: the work lives in the store, not in this handle. dispose() only stops
+	 * following it; a run in progress continues (or resumes when the store is next opened).
+	 */
+	readonly durable?: boolean;
+	/** Durable runtime: the worker's conversation id in the store. */
+	readonly conversationId?: number;
 	/** Events replayed from a reopened session file (empty for new sessions). */
 	readonly history: WorkerEvent[];
 	isBusy(): boolean;
@@ -41,6 +56,8 @@ export interface WorkerHandle {
 	abort(): Promise<void>;
 	/** Remove every queued (not yet delivered) message and return the texts, steering first (pi's clearQueue). */
 	clearQueue(): string[];
+	/** Durable runtime: messages held in memory during a rollover (not in the store), taken out. */
+	takeHeld?(): string[];
 	dispose(): void;
 	lastAssistantText(): string | undefined;
 }
@@ -133,6 +150,14 @@ export class SdkSessionHost implements SessionHost {
 		}
 
 		let busy = false;
+		const emitContext = () => {
+			try {
+				const u = session.getContextUsage();
+				if (u && u.tokens != null && u.contextWindow > 0) onEvent({ type: "context", tokens: u.tokens, window: u.contextWindow });
+			} catch {}
+		};
+		// a reopened session: its usage is known from its last answer
+		setTimeout(emitContext, 0);
 		session.subscribe((e) => {
 			switch (e.type) {
 				case "agent_start":
@@ -150,8 +175,10 @@ export class SdkSessionHost implements SessionHost {
 					if (e.message.role === "assistant") onEvent({ type: "assistant", text: textOf(e.message.content), done: false });
 					break;
 				case "message_end":
-					if (e.message.role === "assistant")
+					if (e.message.role === "assistant") {
 						onEvent({ type: "assistant", text: textOf(e.message.content), done: true, error: e.message.errorMessage });
+						emitContext();
+					}
 					break;
 				case "tool_execution_start":
 					onEvent({ type: "tool_start", id: e.toolCallId, name: e.toolName, args: e.args });

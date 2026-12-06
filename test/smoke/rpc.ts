@@ -1,6 +1,8 @@
 /** Shared bits of the smoke tests: a tiny JSONL client for `pi --mode rpc`, checks, git helpers. */
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { existsSync, readdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 export const MODEL = process.env.SMOKE_MODEL ?? "openai-codex/gpt-6-luna";
@@ -121,3 +123,31 @@ export class Rpc {
 export const isInbox = (r: Rec) => r.type === "message_end" && r.message?.role === "custom" && r.message?.customType === "orchestrator-inbox";
 export const inboxText = (r: Rec) => (typeof r.message?.content === "string" ? r.message.content : JSON.stringify(r.message?.content));
 
+// ---- durable store (read-only, while or after pi runs) -------------------------------------
+
+/** The repo's state dir under `home` (`<home>/<repo>-<hash>`), if it exists. */
+export function stateDir(home: string, repoName: string): string | undefined {
+	if (!existsSync(home)) return undefined;
+	const d = readdirSync(home).find((x) => x.startsWith(`${repoName}-`));
+	return d ? `${home}/${d}` : undefined;
+}
+
+/** Every row of the durable SQLite store as text (for substring checks), "" when absent. */
+export function storeText(dir: string | undefined): string {
+	const file = dir && `${dir}/durable.sqlite`;
+	if (!file || !existsSync(file)) return "";
+	const db = new DatabaseSync(file, { readOnly: true });
+	try {
+		const tables = db.prepare("select name from sqlite_master where type='table'").all() as Array<{ name: string }>;
+		let all = "";
+		for (const t of tables)
+			for (const r of db.prepare(`select * from "${t.name}"`).all())
+				// raw column values (JSON documents stay single-escaped, as in a pi session file)
+				all += `${Object.values(r as Record<string, unknown>)
+					.map((v) => (v instanceof Uint8Array ? Buffer.from(v).toString("utf8") : String(v)))
+					.join("\t")}\n`;
+		return all;
+	} finally {
+		db.close();
+	}
+}

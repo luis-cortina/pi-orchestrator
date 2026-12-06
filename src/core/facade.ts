@@ -34,6 +34,9 @@ export class OrchestratorFacade implements Orchestrator {
 	get active(): boolean {
 		return this.manager?.active ?? false;
 	}
+	get rolloverAt(): number | undefined {
+		return this.manager?.rolloverAt;
+	}
 	list(opts?: { includeTerminated?: boolean }): SessionRecord[] {
 		return this.manager?.list(opts) ?? [];
 	}

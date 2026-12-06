@@ -14,7 +14,7 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import type { Orchestrator, OrchestratorChange, QueuedMessage, TranscriptItem } from "../types.ts";
-import { sanitize, statusText, type UiTheme } from "./format.ts";
+import { contextText, sanitize, statusText, type UiTheme } from "./format.ts";
 
 const HEADER_LINES = 3; // title, branch/worktree, rule
 const FOOTER_LINES = 3; // rule, input, help/message
@@ -303,7 +303,9 @@ export class SessionView implements Focusable {
 		const header = rec
 			? [
 					`${t.fg("accent", t.bold(`${rec.index || "-"} ${rec.id}`))}  ${t.bold(sanitize(rec.name))}  ${statusText(t, rec.status)}`,
-					t.fg("muted", `branch ${rec.branch} · ${rec.worktreePath}`),
+					// context use first: the path may be cut at narrow widths, the percentage should not
+					(rec.context ? `${contextText(t, rec, this.orch.rolloverAt)}${t.fg("muted", `${rec.rollovers ? ` · rolled over ${rec.rollovers}×` : ""} · `)}` : "") +
+						t.fg("muted", `branch ${rec.branch} · ${rec.worktreePath}`),
 				]
 			: [t.fg("error", `session ${this.id} no longer exists`), ""];
 

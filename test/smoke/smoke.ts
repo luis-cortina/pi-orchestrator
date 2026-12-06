@@ -18,6 +18,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSyn
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { storeText } from "./rpc.ts";
 
 const MODEL = process.env.SMOKE_MODEL ?? "openai-codex/gpt-6-luna";
 const TIMEOUT_MS = Number(process.env.SMOKE_TIMEOUT_MS ?? 6 * 60_000);
@@ -207,7 +208,9 @@ async function main(): Promise<number> {
 		const w = workers[0] ?? {};
 		check("worker id / branch naming", w.id === "smoke-repo-1" && w.branch === "orch/smoke-repo-1", `${w.id} ${w.branch}`);
 		check("registry records the done report", w.lastReport?.kind === "done", JSON.stringify(w.lastReport));
-		check("worker session file exists", !!w.sessionFile && existsSync(w.sessionFile), w.sessionFile);
+		// new workers run on the durable runtime by default: their conversation is in the SQLite store
+		check("worker runs on the durable runtime", w.runtime === "durable" && typeof w.durableConversationId === "number", `${w.runtime} ${w.durableConversationId}`);
+		check("worker conversation is in the store", storeText(join(home, keyDir!)).includes("add smoke file"));
 		const wt = String(w.worktreePath ?? "");
 		check("worktree exists under the state home", wt.startsWith(home) && existsSync(join(wt, ".git")), wt);
 		check("worktree is on the worker branch", trySh(wt, "git rev-parse --abbrev-ref HEAD") === w.branch);
@@ -228,7 +231,7 @@ async function main(): Promise<number> {
 		check("orchestrator told the PR was opened", true);
 		console.log(`      ${inboxText(seen).replace(/\n/g, "\n      ")}`);
 
-		const sessionText = () => (w.sessionFile && existsSync(w.sessionFile) ? readFileSync(w.sessionFile, "utf8") : "");
+		const sessionText = () => storeText(join(home, keyDir!));
 		setGh({ ci: "failing" });
 		await waitUntil(() => /CI is failing on PR #1/.test(sessionText()) && /Fix the issues and push again\./.test(sessionText()), 90_000, "the CI message in the worker session");
 		const ciMsg = sessionText();

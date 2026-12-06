@@ -39,6 +39,11 @@ export interface InterruptedState {
 	queued: Array<QueuedMessage & { wire: string }>;
 	/** It had asked for input (needs_input / stuck) and was waiting: it comes back that way. */
 	waitingInput?: boolean;
+	/**
+	 * Durable runtime: its unfinished run was stopped in the store (not resumed) because it was not being
+	 * restored then; a restore continues it with the continuation message, like a classic worker.
+	 */
+	held?: boolean;
 }
 
 /** CI roll-up of a PR's current head: "none" = no checks reported. */
@@ -127,7 +132,33 @@ export interface SessionRecord {
 	pr?: PullRequestInfo;
 	/** PR feedback-loop dedup state (core-internal; the UI can ignore it). */
 	prFeedback?: PrFeedbackState;
+	/**
+	 * How the worker runs: "durable" (pi-durable, SQLite store) or "classic" (in-process pi
+	 * AgentSession with a session file). Undefined = classic (records from before the durable runtime).
+	 */
+	runtime?: WorkerRuntime;
+	/** Durable runtime: the worker's conversation id in the repository's SQLite store. */
+	durableConversationId?: number;
+	/** Durable runtime: how many times the worker's context was rolled over to a handoff note. */
+	rollovers?: number;
+	/** Context window use as last reported by the worker's session (absent until known). */
+	context?: ContextUsage;
 }
+
+/** How full a session's context window is. */
+/** A chat within this many percentage points of rolloverAt is shown (and noticed) as close to it. */
+export const CONTEXT_WARN_POINTS = 10;
+
+export interface ContextUsage {
+	tokens: number;
+	/** The model's context window in tokens. */
+	window: number;
+	/** tokens / window, 0..100 (rounded). */
+	percent: number;
+	at: number;
+}
+
+export type WorkerRuntime = "durable" | "classic";
 
 /** One rendered line-group in the session view. */
 export interface TranscriptItem {
@@ -171,6 +202,8 @@ export interface OrchestratorChange {
 export interface Orchestrator {
 	/** Is /orchestrator mode on. */
 	readonly active: boolean;
+	/** Context percentage at which a chat rolls over to a handoff note (setting rolloverAt); absent = unknown. */
+	readonly rolloverAt?: number;
 	/** Live sessions sorted by index; terminated ones are appended when includeTerminated. */
 	list(opts?: { includeTerminated?: boolean }): SessionRecord[];
 	get(id: string): SessionRecord | undefined;

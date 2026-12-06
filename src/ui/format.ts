@@ -1,6 +1,8 @@
 /** Shared presentation helpers for the dashboard and the session view. */
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import type { DisplayStatus, ReportKind, SessionRecord } from "../types.ts";
+import { CONTEXT_WARN_POINTS, type DisplayStatus, type ReportKind, type SessionRecord } from "../types.ts";
+
+export { CONTEXT_WARN_POINTS };
 
 /** The slice of pi's Theme the UI uses (lets tests pass a tiny fake). */
 export type UiTheme = Pick<Theme, "fg" | "bold">;
@@ -53,6 +55,22 @@ export function prText(theme: UiTheme, rec: SessionRecord): string {
 		pr.ci === "passing" ? theme.fg("success", "✓") : pr.ci === "failing" ? theme.fg("error", "✗") : pr.ci === "pending" ? theme.fg("muted", "…") : "";
 	const conflict = pr.mergeable === "conflicting" ? theme.fg("warning", "⚠") : "";
 	return theme.fg("accent", `#${pr.number}`) + ci + conflict;
+}
+
+/** Points before the rollover threshold at which the percentage turns into a warning. */
+
+/**
+ * "ctx 42%": context window use. Muted normally, warning within CONTEXT_WARN_POINTS of the rollover
+ * point, error at or past it. "" when unknown.
+ */
+export function contextText(theme: UiTheme, rec: Pick<SessionRecord, "context">, rolloverAt?: number): string {
+	const c = rec.context;
+	if (!c || !(c.window > 0)) return "";
+	const text = `ctx ${c.percent}%`;
+	if (rolloverAt === undefined) return theme.fg("muted", text);
+	if (c.percent >= rolloverAt) return theme.fg("error", text);
+	if (c.percent >= rolloverAt - CONTEXT_WARN_POINTS) return theme.fg("warning", text);
+	return theme.fg("muted", text);
 }
 
 export function workerCount(n: number): string {

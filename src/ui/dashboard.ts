@@ -8,7 +8,7 @@
  */
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Orchestrator, SessionRecord } from "../types.ts";
-import { prText, reportText, sanitize, statusText, type UiTheme } from "./format.ts";
+import { contextText, prText, reportText, sanitize, statusText, type UiTheme } from "./format.ts";
 
 export const BOX_WIDTH = 24;
 const MIN_BOX_WIDTH = 16;
@@ -28,14 +28,18 @@ function fit(text: string, width: number): string {
 	return truncateToWidth(text, Math.max(0, width), "…", true);
 }
 
-/** Render one box as 4 lines of exactly `w` columns. */
-export function renderBox(theme: UiTheme, rec: SessionRecord, w: number, frame: number): string[] {
+/** Render one box as 4 lines of exactly `w` columns. `rolloverAt` colours the context percentage. */
+export function renderBox(theme: UiTheme, rec: SessionRecord, w: number, frame: number, rolloverAt?: number): string[] {
 	const b = (s: string) => theme.fg("border", s);
 	const inner = w - 4; // "│ " + content + " │"
 	const unread = rec.unread > 0 ? " " + theme.fg("accent", `●${rec.unread > 99 ? "99+" : rec.unread}`) : "";
 	const title = ` ${theme.bold(String(rec.index))}${unread} `;
 	const shownTitle = truncateToWidth(title, w - 2, "…");
-	const top = b("╭") + shownTitle + b("─".repeat(Math.max(0, w - 2 - visibleWidth(shownTitle))) + "╮");
+	// context use sits in the top border, right-aligned, when there is room: ╭ 1 ───── ctx 42% ╮
+	const ctx = contextText(theme, rec, rolloverAt);
+	const ctxPart = ctx && w - 2 - visibleWidth(shownTitle) - visibleWidth(ctx) - 2 >= 1 ? ` ${ctx} ` : "";
+	const dashes = Math.max(0, w - 2 - visibleWidth(shownTitle) - visibleWidth(ctxPart));
+	const top = b("╭") + shownTitle + b("─".repeat(dashes)) + ctxPart + b("╮");
 
 	const pr = prText(theme, rec);
 	const prW = visibleWidth(pr);
@@ -55,7 +59,7 @@ export function renderBox(theme: UiTheme, rec: SessionRecord, w: number, frame: 
 }
 
 /** Pure render: boxes laid out left-to-right, wrapping to as many rows as needed. */
-export function renderDashboard(theme: UiTheme, workers: SessionRecord[], width: number, frame = 0): string[] {
+export function renderDashboard(theme: UiTheme, workers: SessionRecord[], width: number, frame = 0, rolloverAt?: number): string[] {
 	if (width <= 0) return [];
 	if (workers.length === 0) return [truncateToWidth(theme.fg("dim", EMPTY_TEXT), width)];
 	if (width < 8) {
@@ -68,7 +72,7 @@ export function renderDashboard(theme: UiTheme, workers: SessionRecord[], width:
 	const shown = workers.length > perRow * MAX_ROWS ? workers.slice(0, perRow * MAX_ROWS - 1) : workers;
 	const lines: string[] = [];
 	for (let i = 0; i < shown.length; i += perRow) {
-		const boxes = shown.slice(i, i + perRow).map((w) => renderBox(theme, w, boxW, frame));
+		const boxes = shown.slice(i, i + perRow).map((w) => renderBox(theme, w, boxW, frame, rolloverAt));
 		for (let row = 0; row < 4; row++) lines.push(boxes.map((box) => box[row]).join(GAP));
 	}
 	const hidden = workers.slice(shown.length);
@@ -116,7 +120,7 @@ export class Dashboard {
 	}
 
 	render(width: number): string[] {
-		return renderDashboard(this.theme, liveWorkers(this.orch), width, this.frame);
+		return renderDashboard(this.theme, liveWorkers(this.orch), width, this.frame, this.orch.rolloverAt);
 	}
 
 	invalidate(): void {}
