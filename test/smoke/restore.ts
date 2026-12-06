@@ -1,5 +1,6 @@
 /**
- * End-to-end smoke test of automatic worker restore: real pi, real model (costs tokens).
+ * End-to-end smoke test of automatic worker restore on the classic runtime (pi session files): real
+ * pi, real model (costs tokens). Durable workers have their own smoke test (durable.ts).
  *
  *   npm run smoke:restore
  *
@@ -60,6 +61,8 @@ async function main(): Promise<number> {
 		await rpc.send({ type: "prompt", message: "/orchestrator on" });
 		await rpc.waitFor((r) => r.type === "extension_ui_request" && /orchestrator mode on/.test(r.message ?? ""), 15_000, "mode-on notification");
 		check("mode on", true);
+		const cfg = await rpc.send({ type: "prompt", message: "/orchestrator config runtime classic" });
+		check("runtime classic for new workers", cfg.success === true && /runtime classic for new workers/.test(String(rpc.notifications().at(-1))), rpc.notifications().at(-1));
 
 		const task =
 			'Spawn exactly one worker named "steps" with this task: "Work in three separate steps, one bash call per step; never combine steps into one call. ' +

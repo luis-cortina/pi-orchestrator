@@ -6,13 +6,16 @@ its own git worktree and branch. Workers report back, message each other, and ca
 and cleaned up. It mirrors the core loop of Agent Orchestrator (AO), inside the pi process: no daemon
 and no external executable.
 
-Workers are in-process pi `AgentSession`s (`createAgentSession`, `cwd` = the worktree, own session file,
-no extensions loaded, worker role prompt appended, worker tools passed as closures).
+Workers run inside the pi process, in one of two runtimes: **durable** (the default for new workers:
+pi-durable conversations in a SQLite store that survive crashes and roll over to a handoff note instead of
+compacting, see [Durable workers](#durable-workers-sqlite)) or **classic** (pi `AgentSession`s from
+`createAgentSession`, one session file each). Both get the worktree as `cwd`, no extensions, the worker
+role prompt and the worker tools.
 
 ## Install
 
 ```bash
-npm install                          # dev dependencies only (types, typebox, typescript)
+npm install                          # pi-durable + chord (durable workers; Node >= 22.18 for node:sqlite), dev tools
 pi -e /path/to/pi-orchestrator       # try it for one run
 pi install /path/to/pi-orchestrator  # or install it
 # or: ln -s /path/to/pi-orchestrator ~/.pi/agent/extensions/pi-orchestrator
@@ -34,7 +37,7 @@ Pull-request tracking needs the [GitHub CLI](https://cli.github.com) (`gh`) on `
 | `/orchestrator spawn "<name>" <prompt>` | spawn a worker yourself |
 | `/orchestrator send <id> <message>` | type to a worker (delivered unframed, like the session view) |
 | `/orchestrator kill <id>` / `restore <id>` / `rename <id> <name>` / `cleanup [--dry-run]` | |
-| `/orchestrator config [autoRestore on\|off]` | show or change settings (persisted in `registry.json` for the repo) |
+| `/orchestrator config [autoRestore on\|off \| runtime durable\|classic \| rolloverAt <percent>]` | show or change settings (persisted in `registry.json` for the repo) |
 | `/agent <slot\|id>` | open a worker's session view |
 
 While the mode is on:
@@ -72,6 +75,53 @@ only the process that owns the repository restores anything. If pi died without 
 (killed, crashed), the next owner treats the workers it left running as interrupted too.
 `/orchestrator config autoRestore off` turns this off (the markers are kept; `orch_restore` continues an
 interrupted worker the same way).
+
+### Durable workers (SQLite)
+
+New workers run on the **durable runtime** by default: [pi-durable](https://www.npmjs.com/package/@earendil-works/pi-durable)
+inside the pi process, with every conversation entry (user and assistant messages, tool calls and their
+results, resets) committed to one SQLite file before it is acted on. The model, auth and tools are pi's own
+(pi's model runtime, the `read`/`write`/`edit`/`bash` coding tools, the `orch_*` worker tools).
+
+- **Crash safety.** If pi dies (killed, crashed, power loss), the next start reopens the store and the
+  unfinished run goes on by itself: the worker is re-attached to its conversation, with no continuation
+  message. A `bash`, `edit` or `write` call that was in flight is **not run again**: the model gets an error
+  result (`Tool bash was interrupted …`) and decides what to do. The
+  `bash` processes a crashed pi left running are killed when the store is reopened (they are tracked in
+  `durable-children.json`; only a process whose group, pid and start time still match is killed), and a
+  notice says so.
+- **Reload, quit, session switch.** Durable workers are detached, not aborted: their queue stays in the store,
+  and the run continues when the mode comes back (same restore pass and notice as above).
+- **Rollover instead of compaction.** When a worker's context reaches `rolloverAt` percent of the model's
+  context window (default 70) at the end of a run, a handoff note is written from its conversation with a
+  dedicated prompt (task, standing instructions, done so far, current state, decisions, open questions,
+  next steps), and the conversation is **reset** to that note. Nothing is deleted: the old entries stay in
+  the store, before the reset entry. pi-durable's own compaction stays as a safety net for a single run
+  that overflows the window.
+- **Context use.** Each worker's dashboard box and its session view header show `ctx NN%` (tokens used /
+  context window, from the last model call), in the warning color within 10 points of `rolloverAt` and in
+  the error color past it, plus `rolled over N×` in the header. A notice warns once when a worker gets
+  within 10 points. Classic workers show `ctx NN%` too, but pi compacts them at its own threshold.
+
+`/orchestrator config runtime classic` sends new workers to the classic runtime (one pi `AgentSession` per
+worker, with a session file under `sessions/`), `runtime durable` back. Existing workers keep the runtime
+they were spawned on; workers recorded before the durable runtime existed are classic. If the durable
+runtime cannot open (no access to pi's model runtime, SQLite unavailable), a spawn falls back to classic
+with a warning instead of failing. `/orchestrator config rolloverAt <20-90>` sets the threshold.
+
+The store is `durable.sqlite` in the repository's state directory (see State). Each worker's record in
+`registry.json` has its `durableConversationId`. To read a worker's whole conversation, old contexts
+included:
+
+```bash
+cd ~/.pi/agent/orchestrator/<repo>-<hash>
+jq '.sessions[] | {id, name, runtime, durableConversationId, rollovers}' registry.json
+sqlite3 durable.sqlite "select id, json_extract(record,'$.kind'), substr(json_extract(record,'$.model'),1,300)
+  from entries where conversation_id = <durableConversationId> order by id"
+```
+
+Entry kinds are `pi.user`, `pi.assistant`, `pi.tool-result`, `pi.system`, `pi.reset` (a rollover; the
+handoff note is in it) and `pi.compaction`. The store is opened in WAL mode; reading it while pi runs is fine.
 
 Only one pi process can be the orchestrator of a repository. Turning the mode on, or any command that
 changes workers (spawn, send, kill, restore, rename, cleanup), claims the repository and fails with
@@ -174,8 +224,9 @@ iTerm2 with CSI-u). Not Terminal.app; tmux usually not even with `extended-keys`
 
 ### State
 
-`~/.pi/agent/orchestrator/<repo>-<hash>/` holds `registry.json`, `sessions/` (worker session files) and
-`worktrees/<id>/`. Nothing is written into the repository's working tree. `PI_ORCHESTRATOR_HOME` moves
+`~/.pi/agent/orchestrator/<repo>-<hash>/` holds `registry.json`, `durable.sqlite` (durable workers'
+conversations; with its `-wal`/`-shm` files), `durable-children.json` (bash processes of durable workers),
+`sessions/` (classic worker session files) and `worktrees/<id>/`. Nothing is written into the repository's working tree. `PI_ORCHESTRATOR_HOME` moves
 the root (the tests use it).
 
 ## Development
@@ -197,10 +248,17 @@ commit and registry, kills the worker, and checks that the worktree is gone and 
 `test/smoke/restore.ts` (`npm run smoke:restore` alone) reloads the extension runtime while a worker is
 mid-turn and checks it comes back without any command, gets the continuation message and reports done;
 then it quits pi, starts it again with `-c`, and checks the now idle worker comes back idle without a
-model call.
+model call. It runs on the classic runtime.
+
+`test/smoke/durable.ts` (`npm run smoke:durable` alone) SIGKILLs pi while a durable worker sits in a long
+`sleep`, starts it again with `-c`, and checks that the worker resumes from SQLite without a continuation
+message, that the interrupted `bash` call got an interrupted result instead of a rerun, that the orphaned
+`sleep` was killed, and that the worker finishes. With `PI_ORCHESTRATOR_ROLLOVER_TOKENS=1` (an absolute
+token threshold, for tests) it then checks that the worker rolled over, that the store keeps the old entries
+next to the reset, and that the worker answers in its new context.
 
 Layout: `src/types.ts` is the contract between core and UI; `src/core/` is UI-free (registry, worktree,
-host, manager, inbox, prompts, tools, transcript); `src/ui/` is the dashboard, session view and keys.
+host, durable-host, durable-env, handoff, manager, inbox, prompts, tools, transcript); `src/ui/` is the dashboard, session view and keys.
 
 ## Deviations from the spec
 

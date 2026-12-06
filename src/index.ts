@@ -5,6 +5,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { OrchestratorFacade } from "./core/facade.ts";
+import { DurableSessionHost } from "./core/durable-host.ts";
 import { SdkSessionHost } from "./core/host.ts";
 import { CliGhClient, type GhClient } from "./core/gh.ts";
 import { Inbox, type InboxEntry } from "./core/inbox.ts";
@@ -13,6 +14,7 @@ import { POLL_MS, PrObserver } from "./core/pr-observer.ts";
 import { orchestratorPrompt } from "./core/prompts.ts";
 import { Registry } from "./core/registry.ts";
 import { formatTable, ORCHESTRATOR_TOOL_NAMES, orchestratorTools, workerTools } from "./core/tools.ts";
+import type { WorkerRuntime } from "./types.ts";
 import { hasGitHubOrigin, repoRoot } from "./core/worktree.ts";
 import { mountUi } from "./ui/index.ts";
 
@@ -46,8 +48,38 @@ export interface ExtensionOptions {
 	gh?: GhClient;
 }
 
+/** Does this look like a pi-ai Models collection (pi's ModelRuntime)? */
+// biome-ignore lint: duck typing over an untyped private field
+function isModels(m: any): boolean {
+	return !!m && typeof m.getModel === "function" && typeof m.streamSimple === "function" && typeof m.completeSimple === "function";
+}
+
+/**
+ * pi-ai Models for the durable runtime: pi's own ModelRuntime (same credentials, extension providers
+ * and model selection as the main session), read from the model registry's private `runtime` field;
+ * else a ModelRuntime of our own over the same agent dir. Rejects when neither works; spawns then
+ * fall back to the classic runtime with a notice.
+ */
+let fallbackRuntime: Promise<unknown> | undefined;
+async function durableModels(ctx: ExtensionContext | undefined): Promise<unknown> {
+	// biome-ignore lint: private field of pi's ModelRegistry
+	const live = (ctx?.modelRegistry as any)?.runtime;
+	if (isModels(live)) return live;
+	try {
+		const sdk = await import("@earendil-works/pi-coding-agent");
+		fallbackRuntime ??= sdk.ModelRuntime.create();
+		const own = await fallbackRuntime;
+		if (isModels(own)) return own;
+	} catch (err) {
+		fallbackRuntime = undefined;
+		throw new Error(`no model runtime for durable workers: ${(err as Error).message}`);
+	}
+	throw new Error("no model runtime for durable workers");
+}
+
 export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): void {
 	const facade = new OrchestratorFacade();
+	let durableHost: DurableSessionHost | undefined;
 	const gh = opts.gh ?? new CliGhClient();
 	/** PR feedback loop; created in session_start, runs only while the mode is on (never in the factory). */
 	let prObserver: PrObserver | undefined;
@@ -134,10 +166,29 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					pi.sendMessage({ customType: INBOX_MESSAGE, content: text, display: true, details: { entries } }, { triggerTurn: trigger, deliverAs: "followUp" }),
 			});
 			const host = new SdkSessionHost(() => ctxRef);
+			const notice = (text: string, level: "info" | "warning" | "error") => {
+				if (ctxRef?.hasUI) ctxRef.ui.notify(text, level);
+				else console.error(text);
+			};
+			const durable = new DurableSessionHost({
+				dir: registry.dir,
+				models: () => durableModels(ctxRef),
+				workerFor: (conversationId) => registry.all().find((r) => r.runtime === "durable" && r.durableConversationId === conversationId)?.id,
+				toolsFor: (id) => workerTools(mgr, id),
+				// shapes only (name, description, schema): execute goes through toolsFor
+				toolTemplates: workerTools({ orchestratorId: registry.orchestratorId } as unknown as Manager, "template"),
+				thinkingLevel: () => ctxRef?.thinkingLevel,
+				rolloverAt: () => registry.settings.rolloverAt,
+				notice,
+				onReport: (text) => notice(`orchestrator (durable): ${text}`, "warning"),
+			});
+			durableHost = durable;
 			let publishDefault: Promise<boolean> | undefined;
 			const mgr: Manager = new Manager({
 				registry,
 				host,
+				durableHost: durable,
+				notice,
 				inbox,
 				workerTools: (id) => workerTools(mgr, id),
 				defaultModel: () => (ctxRef?.model ? `${ctxRef.model.provider}/${ctxRef.model.id}` : undefined),
@@ -187,8 +238,11 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		if (m) {
 			// marks running workers interrupted (on disk) before disposing them; restored on the next start
 			await m.shutdown(event.reason);
+			// running durable work stays pending in the store and resumes with the next owner
+			await durableHost?.close().catch(() => {});
 			m.registry.release();
 		}
+		durableHost = undefined;
 		facade.attach(undefined);
 		ctxRef = undefined;
 	});
@@ -294,14 +348,26 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					}
 					case "config": {
 						const [key, value] = rest;
+						const st = m.registry.settings;
+						const usage = "usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent>]";
 						if (!key) {
-							say(`autoRestore ${m.registry.settings.autoRestore ? "on" : "off"}`);
+							say(`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%`);
 							break;
 						}
-						if (key !== "autoRestore" || (value !== "on" && value !== "off")) throw new Error("usage: /orchestrator config [autoRestore on|off]");
-						m.setAutoRestore(value === "on");
-						say(`autoRestore ${value}`);
-						if (value === "on" && m.active) startAutoRestore(m);
+						if (key === "autoRestore") {
+							if (value !== "on" && value !== "off") throw new Error(usage);
+							m.setAutoRestore(value === "on");
+							say(`autoRestore ${value}`);
+							if (value === "on" && m.active) startAutoRestore(m);
+						} else if (key === "runtime") {
+							if (value !== "durable" && value !== "classic") throw new Error(usage);
+							m.setRuntime(value as WorkerRuntime);
+							say(`runtime ${value} for new workers (existing workers keep theirs)`);
+						} else if (key === "rolloverAt") {
+							const n = Number(String(value ?? "").replace(/%$/, ""));
+							m.setRolloverAt(n);
+							say(`rolloverAt ${n}%`);
+						} else throw new Error(usage);
 						break;
 					}
 					default:

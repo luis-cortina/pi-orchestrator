@@ -77,6 +77,12 @@ export class Transcript {
 			case "error":
 				this.push({ role: "system", text: e.message, isError: true, at });
 				return true;
+			case "notice":
+				this.push({ role: "system", text: e.text, at });
+				return true;
+			case "rollover":
+				this.push({ role: "system", text: `context rolled over (${e.count}); the previous context is kept in the store`, at });
+				return true;
 			case "settled":
 				// close anything left open (e.g. after an abort)
 				if (this.streamingAssistant) this.streamingAssistant.streaming = false;

@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import type { Activity, DisplayStatus, SessionRecord } from "../types.ts";
+import type { Activity, DisplayStatus, SessionRecord, WorkerRuntime } from "../types.ts";
 
 export const NAME_MAX = 100;
 const SAVE_DEBOUNCE_MS = 500;
@@ -67,9 +67,18 @@ interface RegistryFile {
 export interface OrchestratorSettings {
 	/** Bring back workers interrupted by a reload / restart automatically (default true). */
 	autoRestore: boolean;
+	/** Runtime of newly spawned workers (default "durable"); existing workers keep theirs. */
+	runtime: WorkerRuntime;
+	/** Context use (percent of the model's window) at which a chat rolls over to a handoff note (default 70). */
+	rolloverAt: number;
 }
 
-export const DEFAULT_SETTINGS: OrchestratorSettings = { autoRestore: true };
+export const DEFAULT_SETTINGS: OrchestratorSettings = { autoRestore: true, runtime: "durable", rolloverAt: 70 };
+/** rolloverAt bounds: below 20 rolls over constantly, above 90 leaves no room for the handoff request. */
+export const ROLLOVER_MIN = 20;
+export const ROLLOVER_MAX = 90;
+/** The UI warns this many points before the rollover threshold. */
+export const ROLLOVER_WARN_POINTS = 10;
 
 export class Registry {
 	readonly dir: string;

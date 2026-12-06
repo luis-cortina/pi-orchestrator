@@ -24,6 +24,8 @@ export function tempRepo(): { dir: string; repo: string; home: string; cleanup: 
 
 export class FakeHandle implements WorkerHandle {
 	sessionFile: string | undefined;
+	durable?: boolean;
+	conversationId?: number;
 	history: WorkerEvent[] = [];
 	busy = false;
 	sent: string[] = [];
@@ -90,6 +92,17 @@ export class FakeHandle implements WorkerHandle {
 }
 
 export class FakeHost implements SessionHost {
+	/** Play the durable runtime: handles are durable, with a conversation id per worker. */
+	readonly durable: boolean;
+	/** unavailable() answers this (durable runtime cannot open). */
+	unavailableReason: string | undefined;
+	private nextConversation = 1;
+	constructor(opts?: { durable?: boolean }) {
+		this.durable = !!opts?.durable;
+	}
+	async unavailable(): Promise<string | undefined> {
+		return this.unavailableReason;
+	}
 	handles = new Map<string, FakeHandle>();
 	starts: StartOptions[] = [];
 	failNext = false;
@@ -114,7 +127,12 @@ export class FakeHost implements SessionHost {
 			throw new Error("boom");
 		}
 		const h = new FakeHandle(opts, onEvent);
-		if (opts.sessionFile) h.history = this.history;
+		if (this.durable) {
+			h.durable = true;
+			h.sessionFile = undefined;
+			h.conversationId = opts.conversationId ?? this.nextConversation++;
+			if (opts.conversationId !== undefined) h.history = this.history;
+		} else if (opts.sessionFile) h.history = this.history;
 		this.handles.set(opts.id, h);
 		return h;
 	}
@@ -128,6 +146,8 @@ export class FakeHost implements SessionHost {
 export interface Harness {
 	m: Manager;
 	host: FakeHost;
+	durableHost?: FakeHost;
+	notices: string[];
 	registry: Registry;
 	delivered: Array<{ text: string; entries: InboxEntry[]; trigger: boolean }>;
 	orch: { idle: boolean };
@@ -137,12 +157,20 @@ export interface Harness {
 }
 
 export async function harness(
-	opts: { publishDefault?: () => Promise<boolean>; at?: { repo: string; home: string; cleanup: () => void }; host?: FakeHost; restoreConcurrency?: number } = {},
+	opts: {
+		publishDefault?: () => Promise<boolean>;
+		at?: { repo: string; home: string; cleanup: () => void };
+		host?: FakeHost;
+		restoreConcurrency?: number;
+		/** A fake durable host (FakeHost({durable: true})); absent = classic only. */
+		durableHost?: FakeHost;
+	} = {},
 ): Promise<Harness> {
 	const t = opts.at ?? tempRepo();
 	const registry = new Registry(t.repo, t.home);
 	const host = opts.host ?? new FakeHost();
 	const delivered: Harness["delivered"] = [];
+	const notices: string[] = [];
 	const orch = { idle: true };
 	const inbox = new Inbox({ isIdle: () => orch.idle, deliver: (text, entries, trigger) => delivered.push({ text, entries, trigger }) });
 	const { workerTools } = await import("../../src/core/tools.ts");
@@ -155,6 +183,8 @@ export async function harness(
 		publishDefault: opts.publishDefault,
 		restoreConcurrency: opts.restoreConcurrency,
 		restoreStaggerMs: 0,
+		durableHost: opts.durableHost,
+		notice: (text) => notices.push(text),
 	});
-	return { m, host, registry, delivered, orch, repo: t.repo, home: t.home, cleanup: t.cleanup };
+	return { m, host, durableHost: opts.durableHost, notices, registry, delivered, orch, repo: t.repo, home: t.home, cleanup: t.cleanup };
 }

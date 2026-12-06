@@ -85,3 +85,39 @@ test("extension: the PR observer runs only while the mode is on, and stops at sh
 		t.cleanup();
 	}
 });
+
+test("extension: /orchestrator config shows and changes autoRestore, runtime and rolloverAt", async () => {
+	const t = tempRepo();
+	const home = process.env.PI_ORCHESTRATOR_HOME;
+	const log = console.log;
+	const err = console.error;
+	const said: string[] = [];
+	process.env.PI_ORCHESTRATOR_HOME = t.home;
+	console.log = (s: string) => said.push(String(s));
+	console.error = (s: string) => said.push(String(s));
+	const pi = fakePi();
+	try {
+		orchestratorExtension(pi.api as never, { gh: new FakeGh() });
+		const ctx = { cwd: t.repo, hasUI: false, mode: "print", sessionManager: { getBranch: () => [], getSessionFile: () => undefined } };
+		await pi.emit("session_start", ctx);
+		const cmd = pi.commands.get("orchestrator")!;
+		const run = async (args: string) => {
+			await cmd.handler(args, ctx);
+			return said.at(-1)!;
+		};
+		assert.equal(await run("config"), "autoRestore on\nruntime durable (new workers)\nrolloverAt 70%");
+		assert.equal(await run("config runtime classic"), "runtime classic for new workers (existing workers keep theirs)");
+		assert.equal(await run("config rolloverAt 60%"), "rolloverAt 60%");
+		assert.equal(await run("config"), "autoRestore on\nruntime classic (new workers)\nrolloverAt 60%");
+		assert.match(await run("config runtime fast"), /usage: \/orchestrator config/);
+		assert.match(await run("config rolloverAt 99"), /rolloverAt must be/);
+		assert.match(await run("config"), /rolloverAt 60%/, "a rejected value changes nothing");
+		await pi.emit("session_shutdown", ctx);
+	} finally {
+		console.log = log;
+		console.error = err;
+		if (home === undefined) delete process.env.PI_ORCHESTRATOR_HOME;
+		else process.env.PI_ORCHESTRATOR_HOME = home;
+		t.cleanup();
+	}
+});

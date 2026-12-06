@@ -55,6 +55,23 @@ export function prText(theme: UiTheme, rec: SessionRecord): string {
 	return theme.fg("accent", `#${pr.number}`) + ci + conflict;
 }
 
+/** Points before the rollover threshold at which the percentage turns into a warning. */
+export const CONTEXT_WARN_POINTS = 10;
+
+/**
+ * "ctx 42%": context window use. Muted normally, warning within CONTEXT_WARN_POINTS of the rollover
+ * point, error at or past it. "" when unknown.
+ */
+export function contextText(theme: UiTheme, rec: Pick<SessionRecord, "context">, rolloverAt?: number): string {
+	const c = rec.context;
+	if (!c || !(c.window > 0)) return "";
+	const text = `ctx ${c.percent}%`;
+	if (rolloverAt === undefined) return theme.fg("muted", text);
+	if (c.percent >= rolloverAt) return theme.fg("error", text);
+	if (c.percent >= rolloverAt - CONTEXT_WARN_POINTS) return theme.fg("warning", text);
+	return theme.fg("muted", text);
+}
+
 export function workerCount(n: number): string {
 	return `${n} worker${n === 1 ? "" : "s"}`;
 }

@@ -430,3 +430,40 @@ describe("/agent helpers", () => {
 		assert.equal(agentCompletions(o, "zzz"), null);
 	});
 });
+
+describe("context percentage", () => {
+	const colors = { fg: (c: string, s: string) => `<${c}>${s}</${c}>`, bold: (s: string) => s } as never;
+	const ctx = (percent: number) => ({ tokens: percent * 1000, window: 100_000, percent, at: 0 });
+
+	it("contextText: muted, warning within 10 points of rolloverAt, error at or past it, empty when unknown", async () => {
+		const { contextText } = await import("../../src/ui/format.ts");
+		assert.equal(contextText(colors, {}, 70), "");
+		assert.equal(contextText(colors, { context: ctx(42) }, 70), "<muted>ctx 42%</muted>");
+		assert.equal(contextText(colors, { context: ctx(60) }, 70), "<warning>ctx 60%</warning>");
+		assert.equal(contextText(colors, { context: ctx(70) }, 70), "<error>ctx 70%</error>");
+		assert.equal(contextText(colors, { context: ctx(65) }), "<muted>ctx 65%</muted>");
+	});
+
+	it("dashboard box shows ctx NN% in its top border and still fits", () => {
+		const o = fake(3);
+		o.get("demo-1")!.context = ctx(63);
+		for (const width of [40, 80, 120]) {
+			const lines = renderDashboard(theme, o.list(), width, 0, 70);
+			assertFits(lines, width, `width ${width}`);
+			assert.match(strip(lines[0]!), /╭ 1 ─+ ctx 63% ╮/);
+		}
+		// no context known: a plain border
+		assert.doesNotMatch(strip(renderDashboard(theme, o.list(), 80)[0]!).split("╮")[1] ?? "", /ctx/);
+	});
+
+	it("session view header shows ctx NN% and the rollover count", () => {
+		const o = fake(2);
+		const rec = o.get("demo-2")!;
+		rec.context = ctx(55);
+		rec.rollovers = 2;
+		const { v } = view(o, "demo-2");
+		const head = strip(v.render(120)[1]!);
+		assert.match(head, /^ctx 55% · rolled over 2× · branch orch\/demo-2/);
+		assertFits(v.render(40), 40, "narrow header");
+	});
+});
