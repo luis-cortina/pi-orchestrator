@@ -28,6 +28,10 @@ export interface Chat {
 	handoff?: string;
 	/** A handoff written for this chat whose rollover has not happened yet. */
 	pending?: string;
+	/** Id of the newest pi session entry the pending note covers (later entries are added verbatim). */
+	pendingUpTo?: string;
+	/** Turn the mode on when this chat's session is next opened (set before /orchestrator switches to it). */
+	activate?: boolean;
 	/** Set once this chat rolled over to a newer one. */
 	closedAt?: number;
 }
@@ -50,6 +54,8 @@ interface ChatRow {
 	created_at: number;
 	handoff: string | null;
 	pending: string | null;
+	pending_upto: string | null;
+	activate: number | null;
 	closed_at: number | null;
 }
 
@@ -60,6 +66,8 @@ const toChat = (r: ChatRow): Chat => ({
 	createdAt: r.created_at,
 	...(r.handoff !== null ? { handoff: r.handoff } : {}),
 	...(r.pending !== null ? { pending: r.pending } : {}),
+	...(r.pending_upto !== null ? { pendingUpTo: r.pending_upto } : {}),
+	...(r.activate ? { activate: true } : {}),
 	...(r.closed_at !== null ? { closedAt: r.closed_at } : {}),
 });
 
@@ -106,6 +114,9 @@ export class ChatStore {
 			);
 			CREATE INDEX IF NOT EXISTS chat_entries_by_chat ON chat_entries (chat_id, id);
 		`);
+		const cols = new Set((this.conn!.prepare("PRAGMA table_info(chats)").all() as Array<{ name: string }>).map((c) => c.name));
+		if (!cols.has("pending_upto")) this.conn!.exec("ALTER TABLE chats ADD COLUMN pending_upto TEXT");
+		if (!cols.has("activate")) this.conn!.exec("ALTER TABLE chats ADD COLUMN activate INTEGER");
 	}
 
 	close(): void {
@@ -151,8 +162,13 @@ export class ChatStore {
 	}
 
 	/** Step 1 of a rollover: the handoff for `id` is written. */
-	setPending(id: number, handoff: string): void {
-		this.db.prepare("UPDATE chats SET pending = ? WHERE id = ?").run(handoff, id);
+	setPending(id: number, handoff: string, upTo?: string): void {
+		this.db.prepare("UPDATE chats SET pending = ?, pending_upto = ? WHERE id = ?").run(handoff, upTo ?? null, id);
+	}
+
+	/** Ask the next opening of this chat's session to turn the mode on (or clear it). */
+	setActivate(id: number, on: boolean): void {
+		this.db.prepare("UPDATE chats SET activate = ? WHERE id = ?").run(on ? 1 : null, id);
 	}
 
 	/**
@@ -162,7 +178,7 @@ export class ChatStore {
 	rollOver(parentId: number, sessionFile: string, handoff: string, now = Date.now()): Chat {
 		this.db.exec("BEGIN IMMEDIATE");
 		try {
-			this.db.prepare("UPDATE chats SET pending = NULL, closed_at = ? WHERE id = ?").run(now, parentId);
+			this.db.prepare("UPDATE chats SET pending = NULL, pending_upto = NULL, closed_at = ? WHERE id = ?").run(now, parentId);
 			const existing = this.bySession(sessionFile);
 			if (existing) this.db.prepare("UPDATE chats SET parent_id = ?, handoff = ?, closed_at = NULL WHERE id = ?").run(parentId, handoff, existing.id);
 			else this.db.prepare("INSERT INTO chats (session_file, parent_id, created_at, handoff) VALUES (?, ?, ?, ?)").run(sessionFile, parentId, now, handoff);

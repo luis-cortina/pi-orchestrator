@@ -147,13 +147,24 @@ linked to the old one as its parent) starts from that note. The old chat stays a
   notice warns within 10 points; pi's footer already shows the percentage). Also when pi compacts by itself
   (or on `/compact`): the note becomes the compaction summary, so the old chat gets that one compaction
   entry and loses nothing, and the new chat follows as soon as pi is idle. And by hand: `/orchestrator rollover`.
+- **Nothing between the note and the switch is lost.** The note records the last entry it covers. When the
+  new chat starts, the turns after that entry (worker reports, decisions, instructions that arrived while
+  the note was written, or before a crashed rollover was finished) are added verbatim, along with the workers
+  table at that moment.
 - **Crash safety.** The note is stored before the new chat is created, and the new chat is recorded before
   pi switches to it. If pi dies in between, the next start finishes the rollover from the stored note. If
   the new chat never reached the disk (pi saves a session after its first message), it is created again
   from its note.
 - **Always the latest chat.** `/orchestrator` and `/orchestrator on` in any other pi session of the repo,
-  for example a plain `pi` after a restart, switch to the latest orchestrator chat. `pi -c` reopens it
-  directly. Opening an older chat with `/resume` works, and a notice says which chat is the latest.
+  for example a plain `pi` after a restart, switch to the latest orchestrator chat and turn the mode on
+  there, even if it had been turned off in it. Ownership is checked first: while another live pi process is
+  the orchestrator, the command fails with `another pi process (pid N) is the orchestrator` and stays in its
+  session. `pi -c` reopens the latest chat directly. Opening an older chat with `/resume` works, and a notice
+  says which chat is the latest.
+- **Sessions that are not recorded chats.** If the mode comes on in a session that is not in the chain (for
+  example an orchestrator session from before chats were recorded, opened with `/resume`) while a chain
+  exists, that session is not recorded, mirrored or rolled over, and a notice points to the latest chat.
+  When there is no chat yet, the first session the mode runs in becomes chat #1.
 - **Old chats stay readable.** Each old chat keeps its pi session file (open it with `/resume`). Every
   message of every chat is also mirrored in `orchestrator.sqlite`, and the new chat's first message says
   where the old one lives. The model looks things up with **`orch_history`** (`list`, `search` text, `read`
@@ -165,8 +176,10 @@ sqlite3 ~/.pi/agent/orchestrator/<repo>-<hash>/orchestrator.sqlite \
    select id, role, substr(text,1,200) from chat_entries where chat_id = 1 order by id;"
 ```
 
-A rollover replaces the pi session, which stops and restores the workers like a session switch: durable
-workers are re-attached without a message, classic ones get the continuation message.
+A rollover (or the switch to the latest chat) replaces the pi session, which stops the workers like a session
+switch. Because it is the orchestrator's own switch, they are always restored in the new chat, even with
+`autoRestore off`: durable workers are re-attached without a message, classic ones get the continuation message
+(`interrupted by an orchestrator chat switch`).
 
 Only one pi process can be the orchestrator of a repository. Turning the mode on, or any command that
 changes workers (spawn, send, kill, restore, rename, cleanup), claims the repository and fails with

@@ -97,9 +97,14 @@ Use orch_report to keep the orchestrator informed:
 Message the orchestrator (${p.orchestratorId}) or a peer worker with orch_send only for true blockers, cross-session coordination, or decisions you cannot resolve locally. orch_list shows the other sessions. Messages you receive are framed "[from <session-id>] ...".`;
 }
 
+/** InterruptedState.reason of workers stopped by the orchestrator's own chat switch (rollover, latest chat). */
+export const OWN_SWITCH = "chat_switch";
+
 /** What stopped the host, in words, for an InterruptedState.reason. */
 export function interruptionCause(reason: string): string {
 	switch (reason) {
+		case OWN_SWITCH:
+			return "orchestrator chat switch";
 		case "reload":
 			return "reload";
 		case "quit":

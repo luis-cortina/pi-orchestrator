@@ -28,7 +28,7 @@ export interface SessionReport {
  */
 export interface InterruptedState {
 	at: number;
-	/** session_shutdown reason ("reload" | "quit" | "new" | "resume" | "fork"), or "host_exited". */
+	/** session_shutdown reason ("reload" | "quit" | "new" | "resume" | "fork"), "host_exited", or "chat_switch" (the orchestrator's own rollover / latest-chat switch). */
 	reason: string;
 	/** It was running a turn or had queued messages when it was stopped. */
 	midTurn: boolean;

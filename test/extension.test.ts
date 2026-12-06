@@ -121,3 +121,54 @@ test("extension: /orchestrator config shows and changes autoRestore, runtime and
 		t.cleanup();
 	}
 });
+
+test("extension: /orchestrator in a second pi process stays put when another live process owns the repo", async () => {
+	const t = tempRepo();
+	const home = process.env.PI_ORCHESTRATOR_HOME;
+	const log = console.log;
+	const said: string[] = [];
+	process.env.PI_ORCHESTRATOR_HOME = t.home;
+	console.log = (s: string) => said.push(String(s));
+	const pi = fakePi();
+	try {
+		const { Registry } = await import("../src/core/registry.ts");
+		const { ChatStore } = await import("../src/core/chats.ts");
+		const { mkdirSync, writeFileSync } = await import("node:fs");
+		const { join } = await import("node:path");
+		const dir = new Registry(t.repo).dir;
+		mkdirSync(dir, { recursive: true });
+		// the owner (a live process that is not this one) has the latest chat open
+		const latest = join(t.home, "latest.jsonl");
+		writeFileSync(latest, "{}\n");
+		const store = new ChatStore(dir);
+		store.ensure(latest);
+		store.close();
+		writeFileSync(join(dir, "registry.json"), JSON.stringify({ version: 1, counter: 0, owner: { pid: process.ppid }, settings: {}, sessions: [] }));
+
+		orchestratorExtension(pi.api as never, { gh: new FakeGh() });
+		const switched: string[] = [];
+		const ctx = {
+			cwd: t.repo,
+			hasUI: false,
+			mode: "print",
+			sessionManager: { getBranch: () => [], getEntries: () => [], getSessionFile: () => join(t.home, "mine.jsonl") },
+			switchSession: async (p: string) => {
+				switched.push(p);
+				return { cancelled: false };
+			},
+		};
+		await pi.emit("session_start", ctx);
+		const cmd = pi.commands.get("orchestrator")!;
+		for (const sub of ["", "on"]) {
+			await cmd.handler(sub, ctx);
+			assert.match(said.at(-1)!, new RegExp(`another pi process \\(pid ${process.ppid}\\) is the orchestrator`), `/orchestrator ${sub}`);
+		}
+		assert.deepEqual(switched, [], "never switched to the owner's session");
+		await pi.emit("session_shutdown", ctx);
+	} finally {
+		console.log = log;
+		if (home === undefined) delete process.env.PI_ORCHESTRATOR_HOME;
+		else process.env.PI_ORCHESTRATOR_HOME = home;
+		t.cleanup();
+	}
+});

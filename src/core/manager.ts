@@ -7,7 +7,7 @@ import type { InterruptedState, Orchestrator, OrchestratorChange, QueuedMessage,
 import type { SessionHost, StartOptions, WorkerEvent, WorkerHandle } from "./host.ts";
 import type { Inbox, InboxEntry } from "./inbox.ts";
 import type { PrObserverTarget } from "./pr-observer.ts";
-import { continuationMessage, interruptionCause, workerPrompt } from "./prompts.ts";
+import { continuationMessage, interruptionCause, OWN_SWITCH, workerPrompt } from "./prompts.ts";
 import { type Registry, ROLLOVER_MAX, ROLLOVER_MIN, ROLLOVER_WARN_POINTS, validateName } from "./registry.ts";
 import { Transcript, truncate } from "./transcript.ts";
 import * as wt from "./worktree.ts";
@@ -98,6 +98,8 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	private listeners = new Set<(e: OrchestratorChange) => void>();
 	/** Workers whose (auto or manual) restore is in progress. */
 	private restoringIds = new Set<string>();
+	/** The next shutdown is the orchestrator's own chat switch (rollover, latest chat). */
+	private ownSwitch = false;
 	/** Workers being killed: their durable work must not resume if the store opens meanwhile. */
 	private killing = new Set<string>();
 	private restoring: Promise<AutoRestoreSummary | undefined> | undefined;
@@ -384,10 +386,12 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	autoRestore(): Promise<AutoRestoreSummary | undefined> {
 		if (this.restoring) return this.restoring;
 		const reg = this.d.registry;
-		if (this.closing || !reg.settings.autoRestore || !reg.isOwner()) return Promise.resolve(undefined);
+		if (this.closing || !reg.isOwner()) return Promise.resolve(undefined);
+		// autoRestore off still restores what the orchestrator's own chat switch stopped
+		const wanted = (i: InterruptedState) => reg.settings.autoRestore || i.reason === OWN_SWITCH;
 		const jobs = reg
 			.live()
-			.filter((r) => r.interrupted && !r.restoreError && !this.workers.get(r.id)?.handle && !this.restoringIds.has(r.id))
+			.filter((r) => r.interrupted && wanted(r.interrupted) && !r.restoreError && !this.workers.get(r.id)?.handle && !this.restoringIds.has(r.id))
 			.map((r) => ({ id: r.id, intr: r.interrupted as InterruptedState }));
 		if (!jobs.length) return Promise.resolve(undefined);
 		for (const j of jobs) this.restoringIds.add(j.id);
@@ -407,7 +411,14 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		const r = this.d.registry.all().find((x) => x.runtime === "durable" && x.durableConversationId === conversationId);
 		if (!r || r.terminated || this.killing.has(r.id)) return "drop";
 		if (this.workers.get(r.id)?.handle || this.restoringIds.has(r.id)) return "run";
-		if (r.interrupted && !r.restoreError && !r.interrupted.held && this.d.registry.settings.autoRestore && !this.closing) return "run";
+		if (
+			r.interrupted &&
+			!r.restoreError &&
+			!r.interrupted.held &&
+			(this.d.registry.settings.autoRestore || r.interrupted.reason === OWN_SWITCH) &&
+			!this.closing
+		)
+			return "run";
 		return "hold";
 	}
 
@@ -447,6 +458,11 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			this.d.notice?.(`orchestrator: could not stop the durable run of ${r.id}: ${(err as Error).message}`, "warning");
 			return [];
 		}
+	}
+
+	/** The orchestrator is about to replace its pi session itself (true), or that was cancelled (false). */
+	markOwnSwitch(on: boolean): void {
+		this.ownSwitch = on;
 	}
 
 	/** Change the autoRestore setting (persisted with the registry). */
@@ -507,6 +523,8 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	 */
 	async shutdown(reason = "quit"): Promise<void> {
 		this.closing = true;
+		// our own session switch: the workers come back in the new chat whatever autoRestore says
+		if (this.ownSwitch) reason = OWN_SWITCH;
 		for (const wake of this.wakeSleepers) wake();
 		await this.restoring?.catch(() => {});
 		const reg = this.d.registry;

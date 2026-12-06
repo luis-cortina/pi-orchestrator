@@ -119,6 +119,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		},
 		modeEntry: () => ({ customType: MODE_ENTRY, data: { ...mode, active: true } }),
 		notice: notify,
+		ownSwitch: (on) => facade.current?.markOwnSwitch(on),
 	});
 
 	pi.registerMessageRenderer<{ entries: InboxEntry[] }>(INBOX_MESSAGE, (message, _opts, theme) => {
@@ -254,6 +255,8 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type === "custom" && entry.customType === MODE_ENTRY) mode = { ...(entry.data as ModeState) };
 		}
+		// /orchestrator switched here to continue this chat: the mode comes on even if it was left off
+		if (!mode.active && m && orchChat.takeActivation(ctx)) mode.active = true;
 		if (mode.active && m) {
 			mode.active = false;
 			try {
@@ -344,6 +347,8 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 			/** Set when this command replaced the session: the old pi / ctx are stale from then on. */
 			let replaced = false;
 			const toLatest = async (): Promise<boolean> => {
+				// ownership first: a second pi process must not land on the session the owner is using
+				manager().claim(ctx.sessionManager.getSessionFile());
 				const moved = await orchChat.switchToLatest(ctx);
 				if (moved) {
 					replaced = true;

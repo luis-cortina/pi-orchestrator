@@ -36,12 +36,21 @@ export interface OrchestratorChatDeps {
 	/** The mode entry the new chat starts with, so the mode comes back on in it. */
 	modeEntry: () => { customType: string; data: unknown };
 	notice: (text: string, level: "info" | "warning" | "error") => void;
+	/**
+	 * Called right before this controller replaces the pi session (true), and after a replacement that
+	 * was cancelled (false): the shutdown that follows is the orchestrator's own chat switch, after which
+	 * the workers come back whatever autoRestore says.
+	 */
+	ownSwitch?: (on: boolean) => void;
 	/** How often the deferred rollover checks for idle (ms). */
 	pollMs?: number;
 }
 
 // biome-ignore lint: pi session entries are a wide union
 type Entry = any;
+
+/** Most of the later turns kept verbatim after a pending note (the newest part when there is more). */
+const SINCE_MAX_CHARS = 60_000;
 
 /** The conversation of a session branch as messages for the handoff transcript. */
 export function branchMessages(entries: readonly Entry[]): Msg[] {
@@ -77,7 +86,21 @@ export class OrchestratorChat {
 		const store = this.d.store();
 		const file = ctx.sessionManager.getSessionFile();
 		if (!store || !file || !this.d.active()) return;
-		const chat = store.ensure(file);
+		let chat = store.bySession(file);
+		if (!chat) {
+			// a session that is not a recorded chat (e.g. an orchestrator session from before chats were
+			// recorded, opened with /resume) does not take over from the chain: it is recorded only when
+			// there is no chat yet
+			const latest = store.latest();
+			if (latest) {
+				this.d.notice(
+					`orchestrator: this session is not a recorded orchestrator chat (the latest is #${latest.id}); it is not mirrored and does not roll over. /orchestrator on switches to the latest chat`,
+					"warning",
+				);
+				return;
+			}
+			chat = store.ensure(file);
+		}
 		this.chat = chat;
 		const next = store.successor(chat.id);
 		if (chat.pending || (chat.closedAt && next && !existsSync(next.sessionFile))) {
@@ -146,7 +169,8 @@ export class OrchestratorChat {
 		ctx: ExtensionContext,
 	): Promise<{ compaction: { summary: string; firstKeptEntryId: string; tokensBefore: number } } | undefined> {
 		if (!this.chat || !this.d.active()) return undefined;
-		const note = this.chat.pending ?? (await this.writeHandoff(ctx, event.branchEntries, event.signal));
+		const pending = this.chat.pending;
+		const note = pending ? this.withSince(pending, this.chat.pendingUpTo, event.branchEntries) : await this.writeHandoff(ctx, event.branchEntries, event.signal);
 		if (!note) return undefined;
 		this.schedule(ctx);
 		return {
@@ -180,7 +204,9 @@ export class OrchestratorChat {
 			);
 			const note = textOf(msg.content).trim();
 			if (msg.stopReason === "error" || msg.stopReason === "aborted" || !note) throw new Error(msg.errorMessage || "empty handoff note");
-			store.setPending(chat.id, note);
+			// what the note covers: later turns are added verbatim when the rollover happens
+			const upTo = [...entries].reverse().find((e: Entry) => typeof e?.id === "string")?.id as string | undefined;
+			store.setPending(chat.id, note, upTo);
 			this.chat = store.get(chat.id);
 			return note;
 		} catch (err) {
@@ -189,6 +215,30 @@ export class OrchestratorChat {
 		} finally {
 			this.writing = false;
 		}
+	}
+
+	/**
+	 * The handoff as of now: the note, the turns after the entry it covers (verbatim), and the workers
+	 * table at this moment. Worker reports, decisions and instructions that arrived while the note was
+	 * written (or after a crash) are not lost.
+	 */
+	private withSince(note: string, upTo: string | undefined, branch: readonly Entry[]): string {
+		const parts = [note];
+		if (upTo) {
+			const i = branch.findIndex((e: Entry) => e?.id === upTo);
+			if (i === -1)
+				parts.push(
+					`## Since this note was written\n\n(The end of the note could not be located in the chat; check its last turns with orch_history, chat #${this.chat?.id ?? "?"}.)`,
+				);
+			else {
+				const later = branch.slice(i + 1).filter((e: Entry) => e.type !== "compaction" && !(e.type === "custom_message" && e.customType === HANDOFF_MESSAGE));
+				const tail = serializeTranscript(branchMessages(later), SINCE_MAX_CHARS);
+				if (tail) parts.push(`## Since this note was written (verbatim transcript of the later turns)\n\n${tail}`);
+			}
+		}
+		const facts = this.d.facts();
+		if (facts) parts.push(`## Workers now (at the rollover)\n\n${facts}`);
+		return parts.join("\n\n");
 	}
 
 	/** Run `/orchestrator rollover` as soon as pi is idle (only a command can switch sessions). */
@@ -232,15 +282,18 @@ export class OrchestratorChat {
 		const next = store.successor(chat.id);
 		if (chat.closedAt && next) {
 			if (existsSync(next.sessionFile)) {
-				await ctx.switchSession(next.sessionFile);
+				await this.replace(store, () => ctx.switchSession(next.sessionFile));
 				return `switched to the latest orchestrator chat #${next.id}`;
 			}
 			// the new chat was created but never saved (no message reached it): seed it again
 			await this.startChat(ctx, chat, next.handoff ?? "", (newFile) => store.moveSession(next.id, newFile), next.id);
 			return `re-created orchestrator chat #${next.id} from its handoff note`;
 		}
-		const note = chat.pending ?? (await this.writeHandoff(ctx, ctx.sessionManager.getBranch()));
-		if (!note) throw new Error("no handoff note: rollover cancelled");
+		const branch = ctx.sessionManager.getBranch();
+		const written = chat.pending ?? (await this.writeHandoff(ctx, branch));
+		if (!written) throw new Error("no handoff note: rollover cancelled");
+		const fresh = store.get(chat.id) ?? chat;
+		const note = this.withSince(written, fresh.pendingUpTo, ctx.sessionManager.getBranch());
 		let created: Chat | undefined;
 		await this.startChat(ctx, chat, note, (newFile) => {
 			created = store.rollOver(chat.id, newFile, note);
@@ -257,13 +310,47 @@ export class OrchestratorChat {
 		const latest = store.latest();
 		if (!latest || latest.sessionFile === file) return undefined;
 		if (existsSync(latest.sessionFile)) {
-			await ctx.switchSession(latest.sessionFile);
+			// the mode comes on in it even if it was left off there
+			store.setActivate(latest.id, true);
+			await this.replace(store, () => ctx.switchSession(latest.sessionFile), () => store.setActivate(latest.id, false));
 			return `continuing the latest orchestrator chat #${latest.id}`;
 		}
 		const parent = latest.parentId !== undefined ? store.get(latest.parentId) : undefined;
 		if (!parent || !latest.handoff) return undefined; // a chat that was never saved and has no handoff: nothing to continue
 		await this.startChat(ctx, parent, latest.handoff, (newFile) => store.moveSession(latest.id, newFile), latest.id);
 		return `re-created the latest orchestrator chat #${latest.id} from its handoff note`;
+	}
+
+	/**
+	 * Session start with the mode off: turn it on when /orchestrator switched here to continue this chat.
+	 * Returns whether it should be turned on (the flag is consumed).
+	 */
+	takeActivation(ctx: ExtensionContext): boolean {
+		const store = this.d.store();
+		const file = ctx.sessionManager.getSessionFile();
+		const chat = store && file ? store.bySession(file) : undefined;
+		if (!store || !chat?.activate) return false;
+		store.setActivate(chat.id, false);
+		return true;
+	}
+
+	/**
+	 * Replace the pi session (our own switch): tell the manager first, so the shutdown that follows brings
+	 * the workers back in the new session; then close this session's handle on the store, which the old
+	 * session's shutdown may have closed and the setup reopened.
+	 */
+	private async replace(store: ChatStore, run: () => Promise<{ cancelled: boolean }>, onCancel?: () => void): Promise<void> {
+		this.d.ownSwitch?.(true);
+		let cancelled = true;
+		try {
+			cancelled = (await run()).cancelled;
+		} finally {
+			if (cancelled) {
+				this.d.ownSwitch?.(false);
+				onCancel?.();
+			} else store.close();
+		}
+		if (cancelled) throw new Error("the session switch was cancelled");
 	}
 
 	/** New pi session linked to `from`, seeded with the handoff message and the mode entry. */
@@ -276,8 +363,9 @@ export class OrchestratorChat {
 	): Promise<void> {
 		const store = this.d.store()!;
 		const mode = this.d.modeEntry();
-		const r = await ctx.newSession({
-			parentSession: from.sessionFile,
+		await this.replace(store, () =>
+			ctx.newSession({
+				parentSession: from.sessionFile,
 			setup: async (sm) => {
 				const newFile = sm.getSessionFile();
 				if (!newFile) throw new Error("the new session has no file");
@@ -287,8 +375,8 @@ export class OrchestratorChat {
 				sm.appendCustomEntry(mode.customType, mode.data);
 				sm.appendCustomMessageEntry(HANDOFF_MESSAGE, text, true);
 				if (id !== undefined) store.append(id, { role: "handoff", name: HANDOFF_MESSAGE, text });
-			},
-		});
-		if (r.cancelled) throw new Error("the new chat was cancelled");
+				},
+			}),
+		);
 	}
 }

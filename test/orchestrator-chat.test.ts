@@ -29,12 +29,15 @@ function rig(dir: string, opts: { note?: string; active?: boolean } = {}) {
 	const notices: Array<{ text: string; level: string }> = [];
 	const completions: unknown[] = [];
 	let active = opts.active ?? true;
+	let facts = "Orchestrator id: orch-1. Current workers: w-1 (working)";
+	const switches: boolean[] = [];
 	const chat = new OrchestratorChat({
 		pi: { sendUserMessage: ((t: string) => void sent.push(t)) as never },
 		store: () => store,
 		active: () => active,
 		rolloverAt: () => 70,
-		facts: () => "Orchestrator id: orch-1. Current workers: w-1 (working)",
+		facts: () => facts,
+		ownSwitch: (on) => switches.push(on),
 		modeEntry: () => ({ customType: "orchestrator-mode", data: { active: true } }),
 		notice: (text, level) => notices.push({ text, level }),
 		pollMs: 5,
@@ -42,7 +45,10 @@ function rig(dir: string, opts: { note?: string; active?: boolean } = {}) {
 	let n = 0;
 	const newFiles: string[] = [];
 	/** A ctx bound to one session file; newSession / switchSession record what happens. */
-	const ctx = (file: string | undefined, o: { idle?: () => boolean; usage?: { tokens: number | null; contextWindow: number } } = {}) => {
+	const ctx = (
+		file: string | undefined,
+		o: { idle?: () => boolean; usage?: { tokens: number | null; contextWindow: number }; branch?: () => unknown[]; cancel?: boolean } = {},
+	) => {
 		const seeded: Array<{ kind: string; type: string; data: unknown }> = [];
 		const calls = { newSession: [] as Array<{ parentSession?: string }>, switchSession: [] as string[], seeded };
 		const c = {
@@ -52,10 +58,12 @@ function rig(dir: string, opts: { note?: string; active?: boolean } = {}) {
 			getContextUsage: () => (o.usage ? { ...o.usage, percent: null } : undefined),
 			sessionManager: {
 				getSessionFile: () => file,
-				getBranch: () => [
-					{ type: "message", message: { role: "user", content: "spawn a worker for the login bug" } },
-					{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "spawned w-1" }] } },
-				],
+				getBranch:
+					o.branch ??
+					(() => [
+						{ id: "e1", type: "message", message: { role: "user", content: "spawn a worker for the login bug" } },
+						{ id: "e2", type: "message", message: { role: "assistant", content: [{ type: "text", text: "spawned w-1" }] } },
+					]),
 			},
 			modelRegistry: {
 				complete: async (_m: unknown, context: unknown) => {
@@ -77,12 +85,23 @@ function rig(dir: string, opts: { note?: string; active?: boolean } = {}) {
 			},
 			switchSession: async (path: string) => {
 				calls.switchSession.push(path);
-				return { cancelled: false };
+				return { cancelled: !!o.cancel };
 			},
 		};
 		return { c: c as never, calls };
 	};
-	return { store, chat, sent, notices, completions, ctx, newFiles, setActive: (v: boolean) => (active = v) };
+	return {
+		store,
+		chat,
+		sent,
+		notices,
+		completions,
+		ctx,
+		newFiles,
+		switches,
+		setActive: (v: boolean) => (active = v),
+		setFacts: (f: string) => (facts = f),
+	};
 }
 
 test("chats: ensure, latest, rollover chain, successor, search", () => {
@@ -330,6 +349,111 @@ test("orch_history: list, search and read old chats", async () => {
 		await assert.rejects(run({ action: "read" }), /read needs a chat number/);
 		await assert.rejects(run({ action: "search" }), /search needs a query/);
 		s.close();
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("rollover: turns between the note and the rollover reach the new chat verbatim, with the workers table of that moment", async () => {
+	const t = temp();
+	try {
+		const r = rig(t.dir);
+		const file = sessionFile(t.dir, "o");
+		const branch: unknown[] = [
+			{ id: "e1", type: "message", message: { role: "user", content: "spawn a worker for the login bug" } },
+			{ id: "e2", type: "message", message: { role: "assistant", content: [{ type: "text", text: "spawned w-1" }] } },
+		];
+		const c = r.ctx(file, { usage: { tokens: 90_000, contextWindow: 100_000 }, branch: () => branch, idle: () => false });
+		r.chat.attach(c.c);
+		await r.chat.settled(c.c); // the note covers e1..e2
+		assert.equal(r.store.get(r.chat.current!.id)?.pendingUpTo, "e2");
+		// while the note was written / before pi was idle: a worker report started a turn, the human decided
+		branch.push(
+			{ id: "e3", type: "custom_message", customType: "orchestrator-inbox", content: "[done] w-1 \"login\"\nPR #31 opened" },
+			{ id: "e4", type: "message", message: { role: "user", content: "decision: merge PR #31 only after the staging check" } },
+			{ id: "e5", type: "message", message: { role: "assistant", content: [{ type: "text", text: "noted, waiting for staging" }] } },
+		);
+		r.setFacts("Orchestrator id: orch-1. Current workers: w-1 (done, PR #31)");
+		await r.chat.rollover(c.c as never);
+		const seed = String(c.calls.seeded[1].data);
+		assert.match(seed, /## Goal\nFix the login bug/);
+		assert.match(seed, /## Since this note was written \(verbatim transcript of the later turns\)/);
+		assert.match(seed, /\[done\] w-1 "login"\nPR #31 opened/);
+		assert.match(seed, /decision: merge PR #31 only after the staging check/);
+		assert.match(seed, /noted, waiting for staging/);
+		assert.doesNotMatch(seed.split("## Since this note")[1], /spawn a worker for the login bug/, "only the later turns");
+		assert.match(seed, /## Workers now \(at the rollover\)\n\nOrchestrator id: orch-1\. Current workers: w-1 \(done, PR #31\)/);
+		assert.equal(r.completions.length, 1, "no second note request");
+		assert.equal(r.store.latest()?.handoff, seed.slice(seed.indexOf("## Goal")), "the new chat's stored handoff is the full one");
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("rollover: a pending note reused by a later compaction gets the later turns too", async () => {
+	const t = temp();
+	try {
+		const r = rig(t.dir);
+		const file = sessionFile(t.dir, "o");
+		const c = r.ctx(file, { idle: () => false });
+		r.chat.attach(c.c);
+		r.store.setPending(r.chat.current!.id, "OLD NOTE", "e2");
+		r.chat.attach(c.c); // reload the chat with its pending note
+		const res = await r.chat.beforeCompact(
+			{
+				branchEntries: [
+					{ id: "e2", type: "message", message: { role: "user", content: "before" } },
+					{ id: "e7", type: "message", message: { role: "user", content: "a turn after the note" } },
+				],
+				preparation: { firstKeptEntryId: "e7", tokensBefore: 1 },
+			},
+			c.c,
+		);
+		assert.match(res!.compaction.summary, /^OLD NOTE\n\n## Since this note was written[\s\S]*a turn after the note/);
+		assert.equal(r.completions.length, 0);
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("latest: switching marks the latest chat to turn the mode on; a cancelled switch does not", async () => {
+	const t = temp();
+	try {
+		const r = rig(t.dir);
+		const old = sessionFile(t.dir, "old");
+		const latestFile = sessionFile(t.dir, "latest");
+		r.store.rollOver(r.store.ensure(old).id, latestFile, "NOTE");
+		const cancelled = r.ctx(sessionFile(t.dir, "a"), { cancel: true });
+		await assert.rejects(r.chat.switchToLatest(cancelled.c as never), /cancelled/);
+		assert.deepEqual(r.switches, [true, false], "the manager is told, then told it did not happen");
+		assert.equal(r.chat.takeActivation(r.ctx(latestFile).c), false);
+		await r.chat.switchToLatest(r.ctx(sessionFile(t.dir, "b")).c as never);
+		assert.deepEqual(r.switches, [true, false, true]);
+		// the latest chat's session starts with the mode off: it is turned on, once
+		r.setActive(false);
+		assert.equal(r.chat.takeActivation(r.ctx(latestFile).c), true);
+		assert.equal(r.chat.takeActivation(r.ctx(latestFile).c), false);
+		assert.ok(r.store.latest(), "the store reopens after the switch closed it");
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("chats: a session that is not a recorded chat does not take over from the latest one", async () => {
+	const t = temp();
+	try {
+		const r = rig(t.dir);
+		const latestFile = sessionFile(t.dir, "latest");
+		r.store.ensure(latestFile);
+		const stray = sessionFile(t.dir, "pre-chats-orchestrator");
+		r.chat.attach(r.ctx(stray).c);
+		assert.equal(r.chat.current, undefined, "not recorded, not mirrored");
+		assert.equal(r.store.latest()?.sessionFile, latestFile);
+		assert.ok(r.notices.some((n) => /not a recorded orchestrator chat \(the latest is #1\)/.test(n.text)));
+		// with no chat yet, the first session the mode runs in becomes chat #1
+		const empty = rig(join(t.dir, "fresh"));
+		empty.chat.attach(empty.ctx(stray).c);
+		assert.equal(empty.chat.current?.id, 1);
 	} finally {
 		t.cleanup();
 	}
