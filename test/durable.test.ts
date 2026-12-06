@@ -351,12 +351,12 @@ test("durable: a message sent as a run settles is answered before any rollover (
 	}
 });
 
-test("durable: a run that starts while the handoff note is written defers the reset", async () => {
+test("durable: a run that starts while the handoff note is written defers the reset; the note is kept and reused", async () => {
 	const t = tempDirs();
 	try {
 		let noteAsked!: () => void;
 		const asked = new Promise<void>((r) => (noteAsked = r));
-		const { models } = fauxModels([
+		const { models, faux } = fauxModels([
 			fauxAssistantMessage("first answer"),
 			() => {
 				noteAsked();
@@ -365,21 +365,22 @@ test("durable: a run that starts while the handoff note is written defers the re
 			// still running when the note comes back
 			() => new Promise((res) => setTimeout(() => res(fauxAssistantMessage("answer to the other input")), 1200)),
 		]);
-		const { host } = durableHost(t.state, models, new Map(), { rolloverTokens: 1_000_000 });
+		const { host } = durableHost(t.state, models, new Map(), { rolloverTokens: 1 });
 		const log = new EventLog();
 		const h = await host.start(startOpts("w-1", t.cwd), log.on);
-		// force a rollover after the first run only
-		(host as unknown as { d: { rolloverTokens: number } }).d.rolloverTokens = 1;
 		h.send("hello");
 		await asked;
-		(host as unknown as { d: { rolloverTokens: number } }).d.rolloverTokens = 1_000_000;
 		// input that does not go through the handle (e.g. resumed or queued elsewhere)
 		const store = await host.open();
 		const conv = (await store.harness.conversation(h.conversationId as never, BACKGROUND_CONTEXT))!;
 		await conv.submit({ type: "input", content: "other input", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
 		await log.wait((e) => e.type === "notice" && /rollover deferred/.test(e.text), 10_000, "the deferred notice");
-		await log.wait((e) => e.type === "assistant" && e.done && e.text === "answer to the other input", 10_000, "the other run's answer");
-		assert.ok(!log.events.some((e) => e.type === "rollover"));
+		const roll = await log.wait((e) => e.type === "rollover", 10_000, "the rollover at the next settle");
+		const answered = log.events.findIndex((e) => e.type === "assistant" && e.done && e.text === "answer to the other input");
+		assert.ok(answered !== -1 && answered < log.events.indexOf(roll), "the other run finished before the reset");
+		assert.ok(roll.type === "rollover" && roll.note.startsWith("## Task\nNOTE"), "the kept note");
+		assert.ok(roll.type === "rollover" && /Since this note was written[\s\S]*other input[\s\S]*answer to the other input/.test(roll.note), "plus what happened since");
+		assert.equal(faux.state.callCount, 3, "no second handoff request");
 		h.dispose();
 		await host.close();
 	} finally {

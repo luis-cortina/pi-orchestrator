@@ -57,8 +57,6 @@ export function prText(theme: UiTheme, rec: SessionRecord): string {
 	return theme.fg("accent", `#${pr.number}`) + ci + conflict;
 }
 
-/** Points before the rollover threshold at which the percentage turns into a warning. */
-
 /**
  * "ctx 42%": context window use. Muted normally, warning within CONTEXT_WARN_POINTS of the rollover
  * point, error at or past it. "" when unknown.

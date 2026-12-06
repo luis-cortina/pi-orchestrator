@@ -31,8 +31,9 @@ Pull-request tracking needs the [GitHub CLI](https://cli.github.com) (`gh`) on `
 
 | Command | |
 |---|---|
-| `/orchestrator` | toggle the mode for this pi session |
+| `/orchestrator` | toggle the mode for this pi session (turning it on continues the latest orchestrator chat) |
 | `/orchestrator on` / `off` | switch it on / off (off restores the previous tool set; workers keep running) |
+| `/orchestrator rollover` | start a new orchestrator chat from a handoff note now (see Orchestrator chats) |
 | `/orchestrator status [all]` | table of workers (`all` includes terminated ones) |
 | `/orchestrator spawn "<name>" <prompt>` | spawn a worker yourself |
 | `/orchestrator send <id> <message>` | type to a worker (delivered unframed, like the session view) |
@@ -101,8 +102,9 @@ results, resets) committed to one SQLite file before it is acted on. The model, 
   message and those messages, like a classic worker. Killing a worker that is not running here aborts its
   run in the store too.
 - **Rollover timing.** A rollover only starts after a run settles with nothing queued and no message on its
-  way, and the reset is skipped (retried at the next settle) if new work arrived while the note was written,
-  so a reset never cuts a run short.
+  way, and the reset is deferred to the next settle if new work arrived while the note was written, so a
+  reset never cuts a run short. The finished note is kept and used then, followed by a verbatim transcript
+  of what happened since it was written (no second note request).
 - **Rollover instead of compaction.** When a worker's context reaches `rolloverAt` percent of the model's
   context window (default 70) at the end of a run, a handoff note is written from its conversation with a
   dedicated prompt (task, standing instructions, done so far, current state, decisions, open questions,
@@ -134,6 +136,38 @@ sqlite3 durable.sqlite "select id, json_extract(record,'$.kind'), substr(json_ex
 Entry kinds are `pi.user`, `pi.assistant`, `pi.tool-result`, `pi.system`, `pi.reset` (a rollover; the
 handoff note is in it) and `pi.compaction`. The store is opened in WAL mode; reading it while pi runs is fine.
 
+### Orchestrator chats
+
+The orchestrator is one pi session at a time, a **chat**. It is never compacted away. When it fills up, a
+handoff note is written with a dedicated prompt (goal, decisions and standing instructions, workers, open
+questions, next steps; the current workers table is given to it) and a **new chat** (a new pi session,
+linked to the old one as its parent) starts from that note. The old chat stays as it was.
+
+- **When.** At the end of a turn, once context use reaches `rolloverAt` (the same setting as workers; a
+  notice warns within 10 points; pi's footer already shows the percentage). Also when pi compacts by itself
+  (or on `/compact`): the note becomes the compaction summary, so the old chat gets that one compaction
+  entry and loses nothing, and the new chat follows as soon as pi is idle. And by hand: `/orchestrator rollover`.
+- **Crash safety.** The note is stored before the new chat is created, and the new chat is recorded before
+  pi switches to it. If pi dies in between, the next start finishes the rollover from the stored note. If
+  the new chat never reached the disk (pi saves a session after its first message), it is created again
+  from its note.
+- **Always the latest chat.** `/orchestrator` and `/orchestrator on` in any other pi session of the repo,
+  for example a plain `pi` after a restart, switch to the latest orchestrator chat. `pi -c` reopens it
+  directly. Opening an older chat with `/resume` works, and a notice says which chat is the latest.
+- **Old chats stay readable.** Each old chat keeps its pi session file (open it with `/resume`). Every
+  message of every chat is also mirrored in `orchestrator.sqlite`, and the new chat's first message says
+  where the old one lives. The model looks things up with **`orch_history`** (`list`, `search` text, `read`
+  a chat in order).
+
+```bash
+sqlite3 ~/.pi/agent/orchestrator/<repo>-<hash>/orchestrator.sqlite \
+  "select id, parent_id, session_file, closed_at from chats;
+   select id, role, substr(text,1,200) from chat_entries where chat_id = 1 order by id;"
+```
+
+A rollover replaces the pi session, which stops and restores the workers like a session switch: durable
+workers are re-attached without a message, classic ones get the continuation message.
+
 Only one pi process can be the orchestrator of a repository. Turning the mode on, or any command that
 changes workers (spawn, send, kill, restore, rename, cleanup), claims the repository and fails with
 `another pi process (pid N) is the orchestrator` while another live pi holds it. Ownership is decided on
@@ -152,6 +186,7 @@ claim is kept while this process still runs workers, even after `/orchestrator o
 | `orch_restore {id}` | re-attach the worktree, resume the saved session file (or restart the saved task); an interrupted mid-turn worker also gets the continuation message and its queued messages |
 | `orch_rename {id, name}` | change the display name |
 | `orch_cleanup {dryRun?}` | remove worktrees of terminated workers, skipping dirty ones |
+| `orch_history {action, chat?, query?, after?, limit?}` | earlier orchestrator chats: `list`, `search` (text, newest first), `read` (a chat's messages in order) |
 
 ### Worker tools
 
@@ -236,7 +271,8 @@ iTerm2 with CSI-u). Not Terminal.app; tmux usually not even with `extended-keys`
 ### State
 
 `~/.pi/agent/orchestrator/<repo>-<hash>/` holds `registry.json`, `durable.sqlite` (durable workers'
-conversations; with its `-wal`/`-shm` files), `durable-children.json` (bash processes of durable workers),
+conversations; with its `-wal`/`-shm` files), `orchestrator.sqlite` (orchestrator chats and their mirror),
+`durable-children.json` (bash processes of durable workers),
 `sessions/` (classic worker session files) and `worktrees/<id>/`. Nothing is written into the repository's working tree. `PI_ORCHESTRATOR_HOME` moves
 the root (the tests use it).
 
@@ -268,8 +304,17 @@ message, that the interrupted `bash` call got an interrupted result instead of a
 token threshold, for tests) it then checks that the worker rolled over, that the store keeps the old entries
 next to the reset, and that the worker answers in its new context.
 
+`test/smoke/orchestrator-chat.ts` (`npm run smoke:chat` alone) rolls the orchestrator over after one turn
+(`PI_ORCHESTRATOR_ROLLOVER_TOKENS=1`) and checks the new chat, the intact old session file and the mirror.
+It restarts pi (a plain new session) and checks that `/orchestrator` continues the latest chat, which still
+knows a codeword from the first chat. It runs `/compact`, which must roll over to a third chat with one
+compaction entry in the second, has the model use `orch_history`, then restarts again and checks that
+`/orchestrator on` reopens the third chat.
+
 Layout: `src/types.ts` is the contract between core and UI; `src/core/` is UI-free (registry, worktree,
-host, durable-host, durable-env, handoff, manager, inbox, prompts, tools, transcript); `src/ui/` is the dashboard, session view and keys.
+host, durable-host, durable-env, handoff, chats, manager, inbox, prompts, tools, transcript); `src/orchestrator-chat.ts`
+and `src/history-tool.ts` are the orchestrator chat rollover and `orch_history`; `src/ui/` is the dashboard, session
+view and keys.
 
 ## Deviations from the spec
 
