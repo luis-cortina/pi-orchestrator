@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { parseEtime } from "../src/core/durable-env.ts";
 import { rolloverThreshold } from "../src/core/durable-host.ts";
@@ -20,6 +21,24 @@ function tempDirs() {
 	mkdirSync(state, { recursive: true });
 	mkdirSync(cwd, { recursive: true });
 	return { root, state, cwd, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+/** Run a durable worker in a child process and SIGKILL it while its bash command runs. */
+async function crashMidBash(t: { state: string; cwd: string }, queue = false): Promise<number> {
+	const child = spawn(process.execPath, [CHILD, t.state, t.cwd, ...(queue ? ["queue"] : [])], { stdio: ["ignore", "pipe", "pipe"] });
+	let out = "";
+	child.stdout.on("data", (d) => (out += d));
+	let err = "";
+	child.stderr.on("data", (d) => (err += d));
+	const t0 = Date.now();
+	while (!(/READY (\d+)/.test(out) && existsSync(join(t.cwd, "count.txt")))) {
+		if (Date.now() - t0 > 20_000 || child.exitCode !== null) throw new Error(`child never started the command: ${out} ${err}`);
+		await new Promise((r) => setTimeout(r, 50));
+	}
+	await new Promise((r) => setTimeout(r, queue ? 600 : 300)); // the bash pid (and the queued message) are recorded
+	child.kill("SIGKILL");
+	await new Promise((r) => child.on("exit", r));
+	return Number(/READY (\d+)/.exec(out)![1]);
 }
 
 const toolUse = (calls: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(calls, { stopReason: "toolUse" });
@@ -93,20 +112,7 @@ test("durable: a message to a busy worker queues; clearQueue takes it back; abor
 test("durable: after a crash mid-bash the run resumes from SQLite, the command is NOT run again, its orphan is killed", async () => {
 	const t = tempDirs();
 	try {
-		const child = spawn(process.execPath, [CHILD, t.state, t.cwd], { stdio: ["ignore", "pipe", "pipe"] });
-		let out = "";
-		child.stdout.on("data", (d) => (out += d));
-		let err = "";
-		child.stderr.on("data", (d) => (err += d));
-		const t0 = Date.now();
-		while (!(/READY (\d+)/.test(out) && existsSync(join(t.cwd, "count.txt")))) {
-			if (Date.now() - t0 > 20_000 || child.exitCode !== null) throw new Error(`child never started the command: ${out} ${err}`);
-			await new Promise((r) => setTimeout(r, 50));
-		}
-		const conversationId = Number(/READY (\d+)/.exec(out)![1]);
-		await new Promise((r) => setTimeout(r, 300)); // let the child record the bash pid
-		child.kill("SIGKILL");
-		await new Promise((r) => child.on("exit", r));
+		const conversationId = await crashMidBash(t);
 
 		const { models } = fauxModels([fauxAssistantMessage("resumed and finished")]);
 		const workers = new Map([[conversationId, "w-1"]]);
@@ -192,6 +198,190 @@ test("durable: unavailable() explains why the runtime cannot open", async () => 
 			},
 		});
 		assert.match((await host.unavailable()) ?? "", /no model runtime/);
+	} finally {
+		t.cleanup();
+	}
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+test("durable: at open, a dropped conversation's unfinished run is aborted and never resumes", async () => {
+	const t = tempDirs();
+	try {
+		const conversationId = await crashMidBash(t);
+		const { models, faux } = fauxModels([fauxAssistantMessage("must not run")]);
+		const asked: number[] = [];
+		const { host, held } = durableHost(t.state, models, new Map(), {
+			admit: (c) => {
+				asked.push(c);
+				return "drop"; // the worker was killed while it was detached
+			},
+		});
+		const store = await host.open();
+		assert.deepEqual(asked, [conversationId]);
+		assert.deepEqual(held, [{ conversationId, admission: "drop", hadRun: true, queued: [] }]);
+		const conv = (await store.harness.conversation(conversationId as never, BACKGROUND_CONTEXT))!;
+		await conv.waitForIdle(BACKGROUND_CONTEXT);
+		await sleep(300);
+		assert.equal(faux.state.callCount, 0, "no model call for a dropped worker");
+		assert.equal(readFileSync(join(t.cwd, "count.txt"), "utf8"), "run\n");
+		await host.close();
+
+		// reopened again (any later spawn or restore): still nothing to resume
+		const again = durableHost(t.state, models, new Map(), { admit: () => "run" });
+		await again.host.open();
+		await sleep(300);
+		assert.equal(faux.state.callCount, 0);
+		assert.deepEqual(again.held, []);
+		await again.host.close();
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("durable: at open, a held conversation's run is aborted and its queued messages handed back", async () => {
+	const t = tempDirs();
+	try {
+		const conversationId = await crashMidBash(t, true);
+		const { models, faux } = fauxModels([fauxAssistantMessage("must not run")]);
+		const { host, held } = durableHost(t.state, models, new Map(), { admit: () => "hold" });
+		await host.open();
+		await sleep(300);
+		assert.deepEqual(held, [{ conversationId, admission: "hold", hadRun: true, queued: ["queued while busy"] }]);
+		assert.equal(faux.state.callCount, 0);
+		await host.close();
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("durable: killing a detached worker (release) aborts its run; a store reopen resumes nothing", async () => {
+	const t = tempDirs();
+	try {
+		const { models, faux } = fauxModels([toolUse([fauxToolCall("bash", { command: "sleep 30" }, { id: "s1" })]), fauxAssistantMessage("must not run")]);
+		const { host } = durableHost(t.state, models, new Map(), { admit: () => "run" });
+		const log = new EventLog();
+		const h = await host.start(startOpts("w-1", t.cwd), log.on);
+		h.send("sleep");
+		await log.wait((e) => e.type === "tool_start" && e.name === "bash");
+		h.send("queued for later");
+		await log.wait((e) => e.type === "queue" && e.followUp.includes("queued for later"));
+		h.dispose(); // detached (reload), the run goes on in the store
+		assert.deepEqual(await host.release(h.conversationId!), ["queued for later"]);
+		const store = await host.open();
+		const conv = (await store.harness.conversation(h.conversationId as never, BACKGROUND_CONTEXT))!;
+		await conv.waitForIdle(BACKGROUND_CONTEXT);
+		await host.close();
+
+		const calls = faux.state.callCount;
+		const again = durableHost(t.state, models, new Map(), { admit: () => "run" });
+		await again.host.open();
+		await sleep(300);
+		assert.equal(faux.state.callCount, calls, "nothing left to resume");
+		await again.host.close();
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("durable: a message sent during a rollover is held, shown as queued, and taken out before a dispose", async () => {
+	const t = tempDirs();
+	try {
+		let noteAsked!: () => void;
+		const asked = new Promise<void>((r) => (noteAsked = r));
+		const { models, faux } = fauxModels([
+			fauxAssistantMessage("first answer"),
+			() => {
+				noteAsked();
+				return new Promise((res) => setTimeout(() => res(fauxAssistantMessage("## Task\nNOTE")), 500));
+			},
+		]);
+		const { host } = durableHost(t.state, models, new Map(), { rolloverTokens: 1 });
+		const log = new EventLog();
+		const h = await host.start(startOpts("w-1", t.cwd), log.on);
+		h.send("hello");
+		await asked;
+		assert.equal(h.isBusy(), true, "busy while the note is written");
+		h.send("sent during the rollover");
+		await log.wait((e) => e.type === "queue" && e.followUp.includes("sent during the rollover"));
+		assert.deepEqual(h.takeHeld!(), ["sent during the rollover"]);
+		h.dispose(); // reload: the rollover is abandoned, nothing is re-sent by the handle
+		await sleep(700);
+		const store = await host.open();
+		const conv = (await store.harness.conversation(h.conversationId as never, BACKGROUND_CONTEXT))!;
+		const all = await conv.entries({ order: "ascending" }, 100, undefined, BACKGROUND_CONTEXT);
+		assert.ok(!all.items.some((e) => e.kind === "pi.reset"), "no reset after the dispose");
+		assert.ok(!JSON.stringify(all.items).includes("sent during the rollover"), "the held message is the manager's now");
+		assert.equal(faux.state.callCount, 2);
+		await host.close();
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("durable: a message sent as a run settles is answered before any rollover (no reset cuts it)", async () => {
+	const t = tempDirs();
+	try {
+		const { models } = fauxModels([
+			fauxAssistantMessage("first answer"),
+			fauxAssistantMessage("second answer"),
+			fauxAssistantMessage("## Task\nNOTE"),
+		]);
+		const { host } = durableHost(t.state, models, new Map(), { rolloverTokens: 1 });
+		const log = new EventLog();
+		let h!: Awaited<ReturnType<typeof host.start>>;
+		let sentOnSettle = false;
+		h = await host.start(startOpts("w-1", t.cwd), (e) => {
+			log.on(e);
+			// a submit in flight at settle time
+			if (e.type === "settled" && !sentOnSettle) {
+				sentOnSettle = true;
+				h.send("right at the settle");
+			}
+		});
+		h.send("hello");
+		await log.wait((e) => e.type === "rollover", 10_000, "the rollover after the second run");
+		const types = log.events.filter((e) => e.type === "assistant" && e.done).map((e) => e.type === "assistant" && e.text);
+		assert.deepEqual(types, ["first answer", "second answer"], "the second message got its answer before the reset");
+		assert.ok(!log.events.some((e) => e.type === "error"), JSON.stringify(log.events.filter((e) => e.type === "error")));
+		h.dispose();
+		await host.close();
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("durable: a run that starts while the handoff note is written defers the reset", async () => {
+	const t = tempDirs();
+	try {
+		let noteAsked!: () => void;
+		const asked = new Promise<void>((r) => (noteAsked = r));
+		const { models } = fauxModels([
+			fauxAssistantMessage("first answer"),
+			() => {
+				noteAsked();
+				return new Promise((res) => setTimeout(() => res(fauxAssistantMessage("## Task\nNOTE")), 400));
+			},
+			// still running when the note comes back
+			() => new Promise((res) => setTimeout(() => res(fauxAssistantMessage("answer to the other input")), 1200)),
+		]);
+		const { host } = durableHost(t.state, models, new Map(), { rolloverTokens: 1_000_000 });
+		const log = new EventLog();
+		const h = await host.start(startOpts("w-1", t.cwd), log.on);
+		// force a rollover after the first run only
+		(host as unknown as { d: { rolloverTokens: number } }).d.rolloverTokens = 1;
+		h.send("hello");
+		await asked;
+		(host as unknown as { d: { rolloverTokens: number } }).d.rolloverTokens = 1_000_000;
+		// input that does not go through the handle (e.g. resumed or queued elsewhere)
+		const store = await host.open();
+		const conv = (await store.harness.conversation(h.conversationId as never, BACKGROUND_CONTEXT))!;
+		await conv.submit({ type: "input", content: "other input", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+		await log.wait((e) => e.type === "notice" && /rollover deferred/.test(e.text), 10_000, "the deferred notice");
+		await log.wait((e) => e.type === "assistant" && e.done && e.text === "answer to the other input", 10_000, "the other run's answer");
+		assert.ok(!log.events.some((e) => e.type === "rollover"));
+		h.dispose();
+		await host.close();
 	} finally {
 		t.cleanup();
 	}

@@ -158,3 +158,110 @@ test("context: rolloverAt is a whole percentage from 20 to 90 and persists", asy
 		h.cleanup();
 	}
 });
+
+test("durable: killing a detached worker stops its run in the store", async () => {
+	const h = await durableHarness();
+	try {
+		const w = await h.m.spawn({ name: "d", prompt: "task" });
+		await h.m.shutdown("reload");
+		const next = await harness({ durableHost: new FakeHost({ durable: true }), at: { repo: h.repo, home: h.home, cleanup: () => {} } });
+		next.m.claim();
+		// killed before any restore: no live handle
+		await next.m.kill(w.id);
+		assert.deepEqual(next.durableHost!.released, [w.durableConversationId]);
+		assert.equal(next.m.get(w.id)!.terminated, true);
+		assert.equal(next.m.admitDurable(w.durableConversationId!), "drop", "a terminated worker's work never resumes");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("durable: admission at store open follows the manager", async () => {
+	const h = await durableHarness();
+	try {
+		const live = await h.m.spawn({ name: "live", prompt: "task" });
+		const idle = await h.m.spawn({ name: "detached", prompt: "task" });
+		assert.equal(h.m.admitDurable(live.durableConversationId!), "run", "running here");
+		assert.equal(h.m.admitDurable(999), "drop", "unknown conversation");
+		await h.m.shutdown("reload");
+		const next = await harness({ durableHost: new FakeHost({ durable: true }), at: { repo: h.repo, home: h.home, cleanup: () => {} } });
+		next.m.claim();
+		const c = idle.durableConversationId!;
+		assert.equal(next.m.admitDurable(c), "run", "interrupted and restored automatically");
+		next.m.setAutoRestore(false);
+		assert.equal(next.m.admitDurable(c), "hold", "autoRestore off: no headless resume");
+		next.m.setAutoRestore(true);
+		next.registry.update(idle.id, { restoreError: "boom" });
+		assert.equal(next.m.admitDurable(c), "hold", "a failed restore: no headless resume");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("durable: held work keeps its queue; a restore continues it with the continuation message", async () => {
+	const h = await durableHarness();
+	try {
+		const w = await h.m.spawn({ name: "d", prompt: "task" });
+		await h.m.shutdown("reload");
+		const next = await harness({ durableHost: new FakeHost({ durable: true }), at: { repo: h.repo, home: h.home, cleanup: () => {} } });
+		next.m.claim();
+		next.m.setAutoRestore(false);
+		next.m.heldDurable([{ conversationId: w.durableConversationId!, admission: "hold", hadRun: true, queued: [`[from ${next.m.orchestratorId}] later`] }]);
+		const intr = next.m.get(w.id)!.interrupted!;
+		assert.equal(intr.held, true);
+		assert.equal(intr.midTurn, true);
+		assert.deepEqual(
+			intr.queued.map((q) => [q.wire, q.text, q.from]),
+			[[`[from ${next.m.orchestratorId}] later`, "later", "orchestrator"]],
+		);
+		await next.m.restore(w.id);
+		const handle = next.durableHost!.h(w.id);
+		assert.deepEqual([...handle.sent, ...handle.followUps], [continuationMessage("reload"), `[from ${next.m.orchestratorId}] later`]);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("durable: messages held by a rollover survive a shutdown and are delivered after the restore", async () => {
+	const h = await durableHarness();
+	try {
+		const w = await h.m.spawn({ name: "d", prompt: "task" });
+		await h.m.send(h.m.orchestratorId, w.id, "during the rollover");
+		const handle = h.durableHost!.h(w.id);
+		// the fake queues sends while busy; play the durable handle holding it during a rollover
+		handle.held = handle.followUps.splice(0);
+		await h.m.shutdown("reload");
+		const intr = h.m.get(w.id)!.interrupted!;
+		assert.deepEqual(
+			intr.queued.map((q) => [q.wire, q.from]),
+			[[`[from ${h.m.orchestratorId}] during the rollover`, "orchestrator"]],
+		);
+		const next = await durableHarness(h);
+		await next.m.autoRestore();
+		assert.deepEqual(next.durableHost!.h(w.id).sent, [`[from ${h.m.orchestratorId}] during the rollover`], "no continuation message, the held message delivered");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("durable: a failed restore stops the run the store resumed and keeps its queue", async () => {
+	const h = await durableHarness();
+	try {
+		const w = await h.m.spawn({ name: "d", prompt: "task" });
+		await h.m.shutdown("reload");
+		const host = new FakeHost({ durable: true });
+		host.failNext = true;
+		host.releaseQueued = ["queued in the store"];
+		const next = await harness({ durableHost: host, at: { repo: h.repo, home: h.home, cleanup: () => {} } });
+		next.m.claim();
+		const summary = await next.m.autoRestore();
+		assert.equal(summary?.failed.length, 1);
+		assert.deepEqual(host.released, [w.durableConversationId]);
+		const intr = next.m.get(w.id)!.interrupted!;
+		assert.equal(intr.held, true);
+		assert.deepEqual(intr.queued.map((q) => q.wire), ["queued in the store"]);
+		assert.equal(next.m.admitDurable(w.durableConversationId!), "hold");
+	} finally {
+		h.cleanup();
+	}
+});

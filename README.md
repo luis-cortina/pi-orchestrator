@@ -1,6 +1,6 @@
 # pi-orchestrator
 
-A [pi](https://github.com/earendil-works/pi) extension (pi 1.7.0) that adds an opt-in `/orchestrator`
+A [pi](https://github.com/earendil-works/pi) extension (pi 1.8.0) that adds an opt-in `/orchestrator`
 mode. In that mode the main pi session becomes a coordinator: it spawns worker agent sessions, each in
 its own git worktree and branch. Workers report back, message each other, and can be killed, restored
 and cleaned up. It mirrors the core loop of Agent Orchestrator (AO), inside the pi process: no daemon
@@ -91,7 +91,18 @@ results, resets) committed to one SQLite file before it is acted on. The model, 
   `durable-children.json`; only a process whose group, pid and start time still match is killed), and a
   notice says so.
 - **Reload, quit, session switch.** Durable workers are detached, not aborted: their queue stays in the store,
-  and the run continues when the mode comes back (same restore pass and notice as above).
+  and the run continues when the mode comes back (same restore pass and notice as above). Messages sent while
+  a rollover note is being written are kept in `registry.json` with the interruption and delivered after it.
+- **Only workers the orchestrator runs resume.** pi-durable resumes unfinished work store-wide, so before
+  the store schedules anything each conversation with unfinished work is checked against the registry: a
+  worker that runs here, is being restored, or will be restored automatically resumes; a killed (or unknown)
+  worker's run is aborted; any other worker (`autoRestore off`, a failed restore) has its run aborted and its
+  queued messages moved into its interruption record, so `orch_restore` continues it with the continuation
+  message and those messages, like a classic worker. Killing a worker that is not running here aborts its
+  run in the store too.
+- **Rollover timing.** A rollover only starts after a run settles with nothing queued and no message on its
+  way, and the reset is skipped (retried at the next settle) if new work arrived while the note was written,
+  so a reset never cuts a run short.
 - **Rollover instead of compaction.** When a worker's context reaches `rolloverAt` percent of the model's
   context window (default 70) at the end of a run, a handoff note is written from its conversation with a
   dedicated prompt (task, standing instructions, done so far, current state, decisions, open questions,
@@ -233,7 +244,7 @@ the root (the tests use it).
 
 ```bash
 npm test           # unit tests, no network: node --test with native TypeScript type stripping (Node >= 22.18)
-npm run typecheck  # tsc --noEmit against pi 1.7.0's shipped types
+npm run typecheck  # tsc --noEmit against pi 1.8.0's shipped types
 npm run smoke      # end-to-end with real pi + a real model; costs tokens
 ```
 

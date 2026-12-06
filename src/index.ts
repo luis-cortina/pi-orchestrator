@@ -173,7 +173,11 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 			const durable = new DurableSessionHost({
 				dir: registry.dir,
 				models: () => durableModels(ctxRef),
-				workerFor: (conversationId) => registry.all().find((r) => r.runtime === "durable" && r.durableConversationId === conversationId)?.id,
+				workerFor: (conversationId) =>
+					registry.all().find((r) => r.runtime === "durable" && r.durableConversationId === conversationId && !r.terminated)?.id,
+				// whether a worker's unfinished durable work resumes is the manager's decision
+				admit: (conversationId) => mgr.admitDurable(conversationId),
+				onHeld: (held) => mgr.heldDurable(held),
 				toolsFor: (id) => workerTools(mgr, id),
 				// shapes only (name, description, schema): execute goes through toolsFor
 				toolTemplates: workerTools({ orchestratorId: registry.orchestratorId } as unknown as Manager, "template"),

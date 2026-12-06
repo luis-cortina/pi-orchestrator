@@ -47,7 +47,9 @@ export function durableHost(
 ) {
 	const tools = reportTools();
 	const notices: string[] = [];
+	const held: import("../../src/core/durable-host.ts").HeldWork[] = [];
 	const host = new DurableSessionHost({
+		onHeld: (h) => held.push(...h),
 		dir,
 		models: async () => models,
 		workerFor: (c) => workers.get(c),
@@ -56,7 +58,7 @@ export function durableHost(
 		notice: (t) => notices.push(t),
 		...extra,
 	});
-	return { host, reports: tools.reports, notices };
+	return { host, reports: tools.reports, notices, held };
 }
 
 export function startOpts(id: string, cwd: string, extra?: Partial<StartOptions>): StartOptions {

@@ -9,6 +9,10 @@
  * - A crash or reload loses nothing: reopening the store resumes the unfinished run where it stopped.
  *   A bash / edit / write call that was running is not run again: the model gets an "interrupted"
  *   error result (pi-durable's rule for tools that are not replay-safe).
+ * - Resuming is store-wide in pi-durable, but whether a worker runs is the manager's decision. Before
+ *   scheduling starts, every conversation with unfinished work is put to `admit`: "run" lets it resume,
+ *   "drop" (killed or unknown worker) aborts it, "hold" (a worker that is not restored now) aborts it
+ *   and hands its queued messages back (`onHeld`) so a later restore re-delivers them.
  * - When a worker's context passes the rollover threshold at the end of a run, a handoff note is
  *   written with a dedicated prompt and the conversation is reset to it. The old entries stay in the
  *   store; pi-durable's own compaction remains as the safety net for a context that fills mid-run.
@@ -55,6 +59,13 @@ export interface DurableStoreOptions {
 	dir: string;
 	// biome-ignore lint: pi-ai Models
 	models: any;
+	/**
+	 * May this conversation's unfinished work resume when the store opens? Default "run". Asked once per
+	 * conversation with live work, before anything is scheduled.
+	 */
+	admit?: (conversationId: number) => Admission;
+	/** Conversations whose work was stopped at open ("hold" / "drop"), with what was queued for them. */
+	onHeld?: (held: HeldWork[]) => void;
 	/** Worker id of a durable conversation (so tools of a worker resumed before it is re-attached still work). */
 	workerFor: (conversationId: number) => string | undefined;
 	/** The worker's pi tools (closures into the manager). */
@@ -63,6 +74,54 @@ export interface DurableStoreOptions {
 	toolTemplates: readonly AnyTool[];
 	/** Failures pi-durable reports without failing a call (a faulted task, a throwing hook). */
 	onReport?: (text: string) => void;
+}
+
+export type Admission = "run" | "hold" | "drop";
+
+export interface HeldWork {
+	conversationId: number;
+	admission: Exclude<Admission, "run">;
+	/** A run was in progress (it was aborted). */
+	hadRun: boolean;
+	/** Messages that were queued for it (withdrawn), oldest first. */
+	queued: string[];
+}
+
+/** Texts queued in a conversation's inbox (read through a watch, which schedules nothing). */
+async function queuedTexts(conv: Conversation): Promise<string[]> {
+	const w = await conv.watch(ctx);
+	try {
+		const q = inboxTexts(w.value.docs["pi.inbox"] as InboxState | undefined);
+		return [...q.steering, ...q.followUp];
+	} finally {
+		await w.stop();
+	}
+}
+
+/**
+ * Before scheduling starts: stop the unfinished work of conversations the manager does not run now.
+ * abortTask / abortSubmission do not enable scheduling, so nothing of theirs runs before it is stopped.
+ */
+async function gate(harness: Harness, admit: ((c: number) => Admission) | undefined): Promise<HeldWork[]> {
+	if (!admit) return [];
+	const insp = await harness.inspect(ctx);
+	const work = new Map<number, { tasks: unknown[]; subs: unknown[] }>();
+	const at = (c: number) => work.get(c) ?? (work.set(c, { tasks: [], subs: [] }), work.get(c)!);
+	for (const t of insp.tasks) if (!t.record.abortRequested) at(t.record.conversationId as number).tasks.push(t.record.id);
+	for (const s of insp.submissions) if (s.status === "queued") at(s.conversationId as number).subs.push(s.id);
+	const held: HeldWork[] = [];
+	for (const [c, w] of work) {
+		const admission = admit(c);
+		if (admission === "run") continue;
+		const conv = await harness.conversation(c as ConversationId, ctx);
+		const queued = admission === "hold" && conv ? await queuedTexts(conv).catch(() => []) : [];
+		// biome-ignore lint: ids come from inspect()
+		for (const s of w.subs) await harness.abortSubmission(s as any, ctx, c as ConversationId).catch(() => {});
+		// biome-ignore lint: ids come from inspect()
+		for (const t of w.tasks) await harness.abortTask(t as any, ctx).catch(() => {});
+		held.push({ conversationId: c, admission, hadRun: w.tasks.length > 0, queued });
+	}
+	return held;
 }
 
 /** The open store: one Harness over one SQLite file. */
@@ -124,7 +183,10 @@ export class DurableStore {
 			ctx,
 		);
 		const store = new DurableStore(harness, file, envs, orphans);
-		harness.resume(); // continue what the previous process left unfinished
+		// stop what the manager does not run now, then continue the rest of what was left unfinished
+		const held = await gate(harness, o.admit);
+		harness.resume();
+		if (held.length) o.onHeld?.(held);
 		return store;
 	}
 
@@ -258,6 +320,19 @@ export class DurableSessionHost implements SessionHost {
 		}
 	}
 
+	/**
+	 * Stop a worker's durable work when it has no live handle (killed while detached, restore failed):
+	 * abort its run and withdraw what was queued for it, returning those texts.
+	 */
+	async release(conversationId: number): Promise<string[]> {
+		const store = await this.open();
+		const conv = await store.harness.conversation(conversationId as ConversationId, ctx);
+		if (!conv) return [];
+		const queued = await queuedTexts(conv).catch(() => []);
+		await conv.abort(ctx);
+		return queued;
+	}
+
 	async checkModel(spec: string): Promise<void> {
 		await this.open();
 		this.resolveModel(spec);
@@ -321,7 +396,9 @@ class DurableHandle implements WorkerHandle {
 	private lastText: string | undefined;
 	private resets = 0;
 	private rolling = false;
+	/** Messages sent while a rollover is being written: submitted after the reset. */
 	private held: string[] = [];
+	private rollAbort: AbortController | undefined;
 	private disposed = false;
 	private readonly onEvent: (e: WorkerEvent) => void;
 	private readonly conv: Conversation;
@@ -407,6 +484,7 @@ class DurableHandle implements WorkerHandle {
 		}
 		this.inbox = v.docs["pi.inbox"] as InboxState | undefined;
 		const q = inboxTexts(this.inbox);
+		q.followUp.push(...this.held);
 		const key = JSON.stringify(q);
 		if (key !== this.queueKey || (initial && (q.steering.length || q.followUp.length))) {
 			this.queueKey = key;
@@ -446,6 +524,7 @@ class DurableHandle implements WorkerHandle {
 	send(text: string): void {
 		if (this.rolling) {
 			this.held.push(text);
+			this.emitQueue();
 			return;
 		}
 		this.sending++;
@@ -462,7 +541,22 @@ class DurableHandle implements WorkerHandle {
 
 	async abort(): Promise<void> {
 		this.held = [];
+		this.rollAbort?.abort();
 		await this.conv.abort(ctx);
+	}
+
+	/** Messages held during a rollover (not in the store yet): taken out, for the manager to keep. */
+	takeHeld(): string[] {
+		const out = this.held.splice(0);
+		if (out.length) this.emitQueue();
+		return out;
+	}
+
+	private emitQueue(): void {
+		const q = inboxTexts(this.inbox);
+		q.followUp.push(...this.held);
+		this.queueKey = JSON.stringify(q);
+		this.onEvent({ type: "queue", ...q });
 	}
 
 	clearQueue(): string[] {
@@ -475,9 +569,13 @@ class DurableHandle implements WorkerHandle {
 		return [...q.steering, ...q.followUp, ...held];
 	}
 
-	/** Stop following the conversation. Its work goes on (or stays pending in the store). */
+	/**
+	 * Stop following the conversation. Its work goes on (or stays pending in the store). Messages held
+	 * by a rollover are not in the store: the manager takes them out first (takeHeld).
+	 */
 	dispose(): void {
 		this.disposed = true;
+		this.rollAbort?.abort();
 		void this.watch?.stop();
 		this.watch = undefined;
 	}
@@ -496,33 +594,64 @@ class DurableHandle implements WorkerHandle {
 			this.d.rolloverAt?.() ?? 70,
 			this.d.rolloverTokens ?? (Number(process.env.PI_ORCHESTRATOR_ROLLOVER_TOKENS) || undefined),
 		);
-		if (!tokens || tokens < threshold || this.rolling) return;
+		if (!tokens || tokens < threshold || this.rolling || this.disposed) return;
+		// new work already on its way: a reset now would end its run; the next settle tries again
+		if (this.hasWork()) return;
 		this.rolling = true;
+		this.rollAbort = new AbortController();
+		const signal = this.rollAbort.signal;
 		this.onEvent({ type: "notice", text: `context at ${tokens} tokens: writing a handoff note and rolling over` });
 		try {
 			const view = await this.conv.context(ctx);
 			const transcript = serializeTranscript(view.messages as AnyMsg[]);
-			const answer = await this.models.completeSimple(this.model, {
-				systemPrompt: WORKER_HANDOFF_SYSTEM,
-				messages: [
-					{
-						role: "user",
-						content: handoffRequest(transcript, `The agent's role prompt (its standing instructions):\n<role>\n${this.opts.appendSystemPrompt}\n</role>`),
-						timestamp: Date.now(),
-					},
-				],
-			});
+			const answer = await this.models.completeSimple(
+				this.model,
+				{
+					systemPrompt: WORKER_HANDOFF_SYSTEM,
+					messages: [
+						{
+							role: "user",
+							content: handoffRequest(transcript, `The agent's role prompt (its standing instructions):\n<role>\n${this.opts.appendSystemPrompt}\n</role>`),
+							timestamp: Date.now(),
+						},
+					],
+				},
+				{ signal },
+			);
+			if (signal.aborted || this.disposed) return;
 			const note = textOf(answer?.content).trim();
-			if (!note || answer?.stopReason === "error") throw new Error(answer?.errorMessage || "empty handoff note");
+			if (!note || answer?.stopReason === "error" || answer?.stopReason === "aborted") throw new Error(answer?.errorMessage || "empty handoff note");
+			// a run that started while the note was written must not be ended by the reset
+			if (this.hasWork() || (await this.busyInStore())) {
+				this.onEvent({ type: "notice", text: "rollover deferred: the worker got new work while the handoff note was written" });
+				return;
+			}
 			const n = this.resets + 1;
 			await this.conv.reset(workerHandoffMessage(note, n), ctx);
 			this.onEvent({ type: "rollover", count: n, note });
 		} catch (err) {
+			if (signal.aborted || this.disposed) return;
 			this.onEvent({ type: "notice", text: `rollover failed, keeping the current context: ${(err as Error).message}` });
 			this.d.notice?.(`orchestrator: rollover of ${this.opts.id} failed: ${(err as Error).message}`, "warning");
 		} finally {
 			this.rolling = false;
-			for (const t of this.held.splice(0)) this.send(t);
+			this.rollAbort = undefined;
+			// after a dispose the manager took the held messages out (takeHeld) before detaching
+			if (!this.disposed) for (const t of this.held.splice(0)) this.send(t);
 		}
+	}
+
+	/** Work this handle knows of: a run, a submit in flight, queued input. */
+	private hasWork(): boolean {
+		return this.run || this.sending > 0 || (this.inbox?.items ?? []).some((it) => it.mode !== "write");
+	}
+
+	/** Live tasks or queued input of this conversation, as the store has them now. */
+	private async busyInStore(): Promise<boolean> {
+		const insp = await this.h.inspect(ctx);
+		return (
+			insp.tasks.some((t) => (t.record.conversationId as number) === this.conversationId && !t.record.background) ||
+			insp.submissions.some((s) => (s.conversationId as number) === this.conversationId && s.status === "queued")
+		);
 	}
 }

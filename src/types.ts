@@ -39,6 +39,11 @@ export interface InterruptedState {
 	queued: Array<QueuedMessage & { wire: string }>;
 	/** It had asked for input (needs_input / stuck) and was waiting: it comes back that way. */
 	waitingInput?: boolean;
+	/**
+	 * Durable runtime: its unfinished run was stopped in the store (not resumed) because it was not being
+	 * restored then; a restore continues it with the continuation message, like a classic worker.
+	 */
+	held?: boolean;
 }
 
 /** CI roll-up of a PR's current head: "none" = no checks reported. */
@@ -141,6 +146,9 @@ export interface SessionRecord {
 }
 
 /** How full a session's context window is. */
+/** A chat within this many percentage points of rolloverAt is shown (and noticed) as close to it. */
+export const CONTEXT_WARN_POINTS = 10;
+
 export interface ContextUsage {
 	tokens: number;
 	/** The model's context window in tokens. */

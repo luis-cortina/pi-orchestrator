@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import type { Activity, DisplayStatus, SessionRecord, WorkerRuntime } from "../types.ts";
+import { type Activity, CONTEXT_WARN_POINTS, type DisplayStatus, type SessionRecord, type WorkerRuntime } from "../types.ts";
 
 export const NAME_MAX = 100;
 const SAVE_DEBOUNCE_MS = 500;
@@ -78,7 +78,7 @@ export const DEFAULT_SETTINGS: OrchestratorSettings = { autoRestore: true, runti
 export const ROLLOVER_MIN = 20;
 export const ROLLOVER_MAX = 90;
 /** The UI warns this many points before the rollover threshold. */
-export const ROLLOVER_WARN_POINTS = 10;
+export const ROLLOVER_WARN_POINTS = CONTEXT_WARN_POINTS;
 
 export class Registry {
 	readonly dir: string;

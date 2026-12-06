@@ -26,6 +26,11 @@ export class FakeHandle implements WorkerHandle {
 	sessionFile: string | undefined;
 	durable?: boolean;
 	conversationId?: number;
+	/** Durable: messages held during a rollover (takeHeld). */
+	held: string[] = [];
+	takeHeld(): string[] {
+		return this.held.splice(0);
+	}
 	history: WorkerEvent[] = [];
 	busy = false;
 	sent: string[] = [];
@@ -102,6 +107,13 @@ export class FakeHost implements SessionHost {
 	}
 	async unavailable(): Promise<string | undefined> {
 		return this.unavailableReason;
+	}
+	/** Conversations whose detached work was stopped (release), and what release returns. */
+	released: number[] = [];
+	releaseQueued: string[] = [];
+	async release(conversationId: number): Promise<string[]> {
+		this.released.push(conversationId);
+		return this.releaseQueued.splice(0);
 	}
 	handles = new Map<string, FakeHandle>();
 	starts: StartOptions[] = [];

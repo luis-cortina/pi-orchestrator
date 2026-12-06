@@ -1,6 +1,8 @@
 /** Shared presentation helpers for the dashboard and the session view. */
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import type { DisplayStatus, ReportKind, SessionRecord } from "../types.ts";
+import { CONTEXT_WARN_POINTS, type DisplayStatus, type ReportKind, type SessionRecord } from "../types.ts";
+
+export { CONTEXT_WARN_POINTS };
 
 /** The slice of pi's Theme the UI uses (lets tests pass a tiny fake). */
 export type UiTheme = Pick<Theme, "fg" | "bold">;
@@ -56,7 +58,6 @@ export function prText(theme: UiTheme, rec: SessionRecord): string {
 }
 
 /** Points before the rollover threshold at which the percentage turns into a warning. */
-export const CONTEXT_WARN_POINTS = 10;
 
 /**
  * "ctx 42%": context window use. Muted normally, warning within CONTEXT_WARN_POINTS of the rollover

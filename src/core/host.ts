@@ -56,6 +56,8 @@ export interface WorkerHandle {
 	abort(): Promise<void>;
 	/** Remove every queued (not yet delivered) message and return the texts, steering first (pi's clearQueue). */
 	clearQueue(): string[];
+	/** Durable runtime: messages held in memory during a rollover (not in the store), taken out. */
+	takeHeld?(): string[];
 	dispose(): void;
 	lastAssistantText(): string | undefined;
 }

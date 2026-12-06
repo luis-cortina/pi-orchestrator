@@ -48,7 +48,11 @@ export interface ManagerDeps {
 	 * Durable runtime host (pi-durable over SQLite). Workers whose record says "durable" run on it;
 	 * absent = every worker runs on `host` (classic).
 	 */
-	durableHost?: SessionHost & { unavailable?(): Promise<string | undefined> };
+	durableHost?: SessionHost & {
+		unavailable?(): Promise<string | undefined>;
+		/** Stop the durable work of a worker that has no live handle; returns what was queued for it. */
+		release?(conversationId: number): Promise<string[]>;
+	};
 	/** A notice for the human (e.g. the durable runtime is unavailable and a worker falls back). */
 	notice?: (text: string, level: "info" | "warning" | "error") => void;
 }
@@ -94,6 +98,8 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	private listeners = new Set<(e: OrchestratorChange) => void>();
 	/** Workers whose (auto or manual) restore is in progress. */
 	private restoringIds = new Set<string>();
+	/** Workers being killed: their durable work must not resume if the store opens meanwhile. */
+	private killing = new Set<string>();
 	private restoring: Promise<AutoRestoreSummary | undefined> | undefined;
 	/** shutdown() started: no new restores; pending stagger pauses end now. */
 	private closing = false;
@@ -289,7 +295,15 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	async kill(id: string): Promise<{ worktreePreserved: boolean; reason?: string }> {
 		const r = this.mustGet(id);
 		this.ensureOwner();
-		await this.stopSession(id);
+		this.killing.add(id);
+		try {
+			await this.stopSession(id);
+			// detached durable worker (interrupted, restore failed, not restored yet): its run is still
+			// in the store, and would resume the next time the store opens
+			await this.releaseDurable(r);
+		} finally {
+			this.killing.delete(id);
+		}
 		let worktreePreserved = false;
 		let reason: string | undefined;
 		if (r.terminated) {
@@ -384,6 +398,57 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		return run;
 	}
 
+	/**
+	 * When the durable store opens: may this conversation's unfinished work resume? Only for a worker
+	 * that runs here or is being (or will be automatically) restored; a killed or unknown worker's work
+	 * is dropped, and the rest is held until the worker is restored.
+	 */
+	admitDurable(conversationId: number): "run" | "hold" | "drop" {
+		const r = this.d.registry.all().find((x) => x.runtime === "durable" && x.durableConversationId === conversationId);
+		if (!r || r.terminated || this.killing.has(r.id)) return "drop";
+		if (this.workers.get(r.id)?.handle || this.restoringIds.has(r.id)) return "run";
+		if (r.interrupted && !r.restoreError && !r.interrupted.held && this.d.registry.settings.autoRestore && !this.closing) return "run";
+		return "hold";
+	}
+
+	/** Durable work stopped when the store opened: keep what was queued, so a restore re-delivers it. */
+	heldDurable(held: Array<{ conversationId: number; admission: "hold" | "drop"; hadRun: boolean; queued: string[] }>): void {
+		for (const h of held) {
+			if (h.admission !== "hold") continue;
+			const r = this.d.registry.all().find((x) => x.runtime === "durable" && x.durableConversationId === h.conversationId);
+			if (!r || r.terminated) continue;
+			this.keepHeld(r, h.queued, h.hadRun);
+		}
+	}
+
+	/** Mark a durable worker's stopped work as interrupted (held), with the withdrawn messages queued. */
+	private keepHeld(r: SessionRecord, wires: string[], hadRun: boolean, base?: InterruptedState): void {
+		const prev = base ?? r.interrupted;
+		const queued = wires.map((wire) => ({ ...wireMsg(wire, this.orchestratorId), wire }));
+		this.d.registry.update(r.id, {
+			interrupted: {
+				at: prev?.at ?? Date.now(),
+				reason: prev?.reason ?? "host_exited",
+				midTurn: hadRun || queued.length > 0 || !!prev?.midTurn,
+				queued: [...(prev?.queued ?? []), ...queued],
+				waitingInput: !!prev?.waitingInput,
+				held: true,
+			},
+		});
+	}
+
+	/** Stop a detached durable worker's work in the store (no live handle); returns the withdrawn messages. */
+	private async releaseDurable(r: SessionRecord): Promise<string[]> {
+		if (r.runtime !== "durable" || r.durableConversationId === undefined || this.workers.get(r.id)?.handle) return [];
+		if (!this.d.durableHost?.release) return [];
+		try {
+			return await this.d.durableHost.release(r.durableConversationId);
+		} catch (err) {
+			this.d.notice?.(`orchestrator: could not stop the durable run of ${r.id}: ${(err as Error).message}`, "warning");
+			return [];
+		}
+	}
+
 	/** Change the autoRestore setting (persisted with the registry). */
 	setAutoRestore(on: boolean): void {
 		this.ensureOwner();
@@ -454,8 +519,9 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			let queued: InterruptedState["queued"] = [];
 			try {
 				// classic: taken out (with who sent each) so nothing queued runs after the abort below;
-				// durable: the queue stays in the store and is delivered when the run resumes
-				if (!h.durable) queued = this.takeQueuedWire(id);
+				// durable: the queue stays in the store and is delivered when the run resumes, except
+				// messages held in memory during a rollover, which are kept here
+				queued = h.durable ? this.takeHeldWire(id) : this.takeQueuedWire(id);
 			} catch {}
 			const prev = r.interrupted; // set when a restore was cut short by this shutdown
 			reg.update(id, {
@@ -568,6 +634,9 @@ export class Manager implements Orchestrator, PrObserverTarget {
 					// keep what the interruption knew, so orch_restore continues the work; restoreError
 					// keeps it out of later automatic passes
 					reg.update(id, { activity: "exited", interrupted: intr, restoreError: error, lastActivityAt: Date.now() });
+					// a durable run the store already resumed must not go on headless: stop it, keep its queue
+					const released = await this.releaseDurable(r);
+					if (r.runtime === "durable") this.keepHeld(this.mustGet(id), released, false, intr);
 					summary.failed.push({ id, error });
 				} finally {
 					this.restoringIds.delete(id);
@@ -630,10 +699,13 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	/** After a restore: one continuation message (or the saved task when the session is gone), then what was queued. */
 	private continueWork(id: string, intr: InterruptedState, resumed: boolean): void {
 		const r = this.mustGet(id);
-		// durable: the store resumed the unfinished run by itself, and its queue never left the store
-		if (resumed && this.workers.get(id)?.handle?.durable) return;
-		const first = resumed ? continuationMessage(intr.reason) : r.prompt;
-		this.deliver(id, first, "orchestrator", this.fromOrchestrator(first));
+		// durable: the store resumed the unfinished run by itself (no continuation message) and its queue
+		// never left the store; only a run that was held at open is continued like a classic one
+		const durableResumed = resumed && !!this.workers.get(id)?.handle?.durable && !intr.held;
+		if (!durableResumed) {
+			const first = resumed ? continuationMessage(intr.reason) : r.prompt;
+			this.deliver(id, first, "orchestrator", this.fromOrchestrator(first));
+		}
 		// re-queued in order, keeping who sent each one (the session view shows them as before)
 		// a PR-loop nudge goes back as "system": it was already counted against the CI budget when the
 		// observer first handed it over, and its idle note must not wake the orchestrator
@@ -646,6 +718,16 @@ export class Manager implements Orchestrator, PrObserverTarget {
 
 	private fromOrchestrator(text: string): QueuedMessage {
 		return { text, from: "orchestrator", fromId: this.orchestratorId, at: Date.now() };
+	}
+
+	/** A durable handle's rollover-held messages, with who sent each (from the outbox). */
+	private takeHeldWire(id: string): InterruptedState["queued"] {
+		const live = this.workers.get(id);
+		const wires = live?.handle?.takeHeld?.() ?? [];
+		return wires.map((wire) => {
+			const sent = live && (takeSent(live.outbox, wire) ?? takeSent(live.queued, wire));
+			return { ...(sent?.msg ?? wireMsg(wire, this.orchestratorId)), wire };
+		});
 	}
 
 	/** takeQueued, also returning each message as the worker received it (framed), for re-delivery. */
@@ -839,6 +921,15 @@ function hasSession(r: SessionRecord): boolean {
 function takeSent(pool: Sent[], wire: string): Sent | undefined {
 	const i = pool.findIndex((s) => s.wire === wire);
 	return i === -1 ? undefined : pool.splice(i, 1)[0];
+}
+
+/** Who sent a message, guessed from its wire form (`[from <id>] ...`) when the outbox no longer knows. */
+function wireMsg(wire: string, orchestratorId: string): QueuedMessage {
+	const m = /^\[from ([^\]]+)\] ([\s\S]*)$/.exec(wire);
+	if (!m) return userMsg(wire);
+	if (m[1] === orchestratorId) return { text: m[2], from: "orchestrator", fromId: orchestratorId, at: Date.now() };
+	if (m[1] === "orchestrator system") return { text: wire, from: "orchestrator", fromId: orchestratorId, at: Date.now() };
+	return { text: m[2], from: "worker", fromId: m[1], at: Date.now() };
 }
 
 /** A queued text with no known sender (not sent through this manager). */
