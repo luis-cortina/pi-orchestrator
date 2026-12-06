@@ -105,6 +105,8 @@ results, resets) committed to one SQLite file before it is acted on. The model, 
   way, and the reset is deferred to the next settle if new work arrived while the note was written, so a
   reset never cuts a run short. The finished note is kept and used then, followed by a verbatim transcript
   of what happened since it was written (no second note request).
+  A rollover cut off by a dispose (a reload, or the orchestrator's own chat switch while the note was written)
+  runs as soon as the worker is re-attached idle.
 - **Rollover instead of compaction.** When a worker's context reaches `rolloverAt` percent of the model's
   context window (default 70) at the end of a run, a handoff note is written from its conversation with a
   dedicated prompt (task, standing instructions, done so far, current state, decisions, open questions,
@@ -155,6 +157,7 @@ linked to the old one as its parent) starts from that note. The old chat stays a
   pi switches to it. If pi dies in between, the next start finishes the rollover from the stored note. If
   the new chat never reached the disk (pi saves a session after its first message), it is created again
   from its note.
+  A rollover that failed or was cancelled is retried at the end of the next turn from the same note.
 - **Always the latest chat.** `/orchestrator` and `/orchestrator on` in any other pi session of the repo,
   for example a plain `pi` after a restart, switch to the latest orchestrator chat and turn the mode on
   there, even if it had been turned off in it. Ownership is checked first: while another live pi process is

@@ -142,7 +142,12 @@ export class OrchestratorChat {
 
 	/** agent_settled: warn near the threshold; past it, write the handoff and roll over. */
 	async settled(ctx: ExtensionContext): Promise<void> {
-		if (!this.chat || !this.d.active() || this.writing || this.chat.pending) return;
+		if (!this.chat || !this.d.active() || this.writing) return;
+		if (this.chat.pending) {
+			// a note is waiting (a rollover that failed, was cancelled or was not dispatched): try again
+			this.schedule(ctx);
+			return;
+		}
 		const usage = ctx.getContextUsage();
 		if (!usage || usage.tokens === null || !usage.contextWindow) return;
 		const at = this.d.rolloverAt();
@@ -332,6 +337,12 @@ export class OrchestratorChat {
 		if (!store || !chat?.activate) return false;
 		store.setActivate(chat.id, false);
 		return true;
+	}
+
+	/** Mode off: a pending "turn on at the next start" request of this chat no longer applies. */
+	clearActivation(): void {
+		const store = this.d.store();
+		if (store && this.chat) store.setActivate(this.chat.id, false);
 	}
 
 	/**

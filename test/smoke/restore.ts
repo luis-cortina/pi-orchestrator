@@ -128,7 +128,7 @@ async function main(): Promise<number> {
 		await rpc.waitFor((r) => r.type === "extension_ui_request" && /terminated/.test(r.message ?? ""), 30_000, "kill notification");
 		check("killed worker terminated", worker()?.terminated === true && !worker()?.interrupted);
 	} catch (err) {
-		check("scenario completed", false, (err as Error).message);
+		check("scenario completed", false, (err as Error).stack ?? String(err));
 		const tail = rpc.log.slice(-15).map((r) => JSON.stringify(r).slice(0, 300));
 		console.log(`--- last rpc records ---\n${tail.join("\n")}\n--- stderr ---\n${rpc.stderr.slice(-2000)}`);
 	} finally {

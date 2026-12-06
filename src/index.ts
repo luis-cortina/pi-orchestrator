@@ -168,6 +168,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		if (mode.savedTools) pi.setActiveTools(mode.savedTools);
 		mode = { active: false };
 		prObserver?.stop();
+		orchChat.clearActivation();
 		orchChat.detach();
 		m?.setActive(false);
 		// keep the claim while workers still run here, so no other pi process can take them over
@@ -255,12 +256,16 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type === "custom" && entry.customType === MODE_ENTRY) mode = { ...(entry.data as ModeState) };
 		}
-		// /orchestrator switched here to continue this chat: the mode comes on even if it was left off
-		if (!mode.active && m && orchChat.takeActivation(ctx)) mode.active = true;
+		// /orchestrator switched here to continue this chat: the mode comes on even if it was left off. The
+		// flag is consumed on every start of the chat, so it never fires later (after an /orchestrator off)
+		const switchedOn = orchChat.takeActivation(ctx) && !mode.active && !!m;
+		if (switchedOn) mode.active = true;
 		if (mode.active && m) {
 			mode.active = false;
 			try {
 				const on = activate(ctx);
+				// the session's own mode entry said off: record it on, so a reload keeps it on
+				if (switchedOn) persistMode();
 				if (ctx.hasUI) ctx.ui.notify(on, "info");
 			} catch (err) {
 				if (mode.savedTools) pi.setActiveTools(mode.savedTools);

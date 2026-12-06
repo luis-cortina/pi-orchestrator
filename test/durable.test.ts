@@ -387,3 +387,47 @@ test("durable: a run that starts while the handoff note is written defers the re
 		t.cleanup();
 	}
 });
+
+test("durable: a rollover cut off by a dispose (reload, orchestrator chat switch) runs when the worker is re-attached idle", async () => {
+	const t = tempDirs();
+	try {
+		let noteAsked!: () => void;
+		const asked = new Promise<void>((r) => (noteAsked = r));
+		const { models, faux } = fauxModels([
+			fauxAssistantMessage("first answer"),
+			// the first note request: cut off by the dispose
+			() => {
+				noteAsked();
+				return new Promise((res) => setTimeout(() => res(fauxAssistantMessage("## Task\nLOST")), 500));
+			},
+			// re-attached: the rollover runs again, without a new message
+			fauxAssistantMessage("## Task\nNOTE-AFTER-REATTACH"),
+		]);
+		const { host } = durableHost(t.state, models, new Map(), { rolloverTokens: 1 });
+		const log = new EventLog();
+		const h = await host.start(startOpts("w-1", t.cwd), log.on);
+		h.send("hello");
+		await asked;
+		h.dispose(); // the session switch stops the worker while the note is written
+		await sleep(700);
+		const log2 = new EventLog();
+		const h2 = await host.start(startOpts("w-1", t.cwd, { conversationId: h.conversationId }), log2.on);
+		const roll = await log2.wait((e) => e.type === "rollover", 10_000, "rollover after re-attach");
+		assert.equal(roll.type === "rollover" && roll.count, 1);
+		const conv = (await (await host.open()).harness.conversation(h.conversationId as never, BACKGROUND_CONTEXT))!;
+		const view = await conv.context(BACKGROUND_CONTEXT);
+		assert.equal(view.entries[0].kind, "pi.reset");
+		assert.match(JSON.stringify(view.entries[0].model), /NOTE-AFTER-REATTACH/);
+		assert.equal(faux.state.callCount, 3, "one answer, the cut-off note, the note after re-attach");
+		// re-attached again after the reset: nothing more to do
+		h2.dispose();
+		const log3 = new EventLog();
+		const h3 = await host.start(startOpts("w-1", t.cwd, { conversationId: h.conversationId }), log3.on);
+		await sleep(300);
+		assert.equal(faux.state.callCount, 3, "no rollover after a reset");
+		h3.dispose();
+		await host.close();
+	} finally {
+		t.cleanup();
+	}
+});

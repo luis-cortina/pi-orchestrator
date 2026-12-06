@@ -279,7 +279,7 @@ async function main(): Promise<number> {
 		check("branch kept", trySh(repo, `git rev-parse --verify --quiet refs/heads/${w.branch}`) !== undefined);
 		check("git worktree list no longer has it", !sh(repo, "git worktree list").includes(wt));
 	} catch (err) {
-		check("scenario completed", false, (err as Error).message);
+		check("scenario completed", false, (err as Error).stack ?? String(err));
 		const tail = rpc.log.slice(-15).map((r) => JSON.stringify(r).slice(0, 300));
 		console.log(`--- last rpc records ---\n${tail.join("\n")}\n--- stderr ---\n${rpc.stderr.slice(-2000)}`);
 	} finally {

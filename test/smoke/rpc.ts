@@ -136,7 +136,13 @@ export function stateDir(home: string, repoName: string): string | undefined {
 export function storeText(dir: string | undefined): string {
 	const file = dir && `${dir}/durable.sqlite`;
 	if (!file || !existsSync(file)) return "";
-	const db = new DatabaseSync(file, { readOnly: true });
+	// pi may be creating the store right now (locked, or not a database yet): read it again next time
+	let db: DatabaseSync;
+	try {
+		db = new DatabaseSync(file, { readOnly: true });
+	} catch {
+		return "";
+	}
 	try {
 		const tables = db.prepare("select name from sqlite_master where type='table'").all() as Array<{ name: string }>;
 		let all = "";
@@ -147,6 +153,8 @@ export function storeText(dir: string | undefined): string {
 					.map((v) => (v instanceof Uint8Array ? Buffer.from(v).toString("utf8") : String(v)))
 					.join("\t")}\n`;
 		return all;
+	} catch {
+		return "";
 	} finally {
 		db.close();
 	}

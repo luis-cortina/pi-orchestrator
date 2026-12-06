@@ -451,6 +451,10 @@ class DurableHandle implements WorkerHandle {
 			this.emitContext(this.lastContext);
 			this.apply(first, true);
 			for (const v of pending.splice(0)) this.apply(v, false);
+			// re-attached idle past the threshold with no reset after the last answer: the rollover that
+			// settle should have started never ran (it was cut off by a dispose, e.g. a reload or the
+			// orchestrator's own chat switch). Run it now instead of waiting for a settle that may not come.
+			if (!this.run && this.lastContext?.kind === "pi.assistant") void this.maybeRollover(this.lastContext);
 		}, 0);
 		this.watch.start(async (call) => {
 			if (call.kind !== "value") return;
@@ -498,7 +502,7 @@ class DurableHandle implements WorkerHandle {
 			if (failure && failure.reason !== "aborted") this.onEvent({ type: "error", message: `run ended without an answer: ${failure.reason}${failure.detail ? ` (${failure.detail})` : ""}` });
 			const aborted = failure?.reason === "aborted";
 			this.onEvent({ type: "settled", aborted });
-			if (!aborted && !failure) void this.maybeRollover(v);
+			if (!aborted && !failure) void this.maybeRollover([...v.entries].reverse().find((e) => e.kind === "pi.assistant") ?? this.lastContext);
 		}
 	}
 
@@ -586,10 +590,13 @@ class DurableHandle implements WorkerHandle {
 		return this.lastText;
 	}
 
-	/** At the end of a run: past the threshold, write a handoff note and reset the conversation to it. */
-	private async maybeRollover(v: ConversationView): Promise<void> {
-		const last = [...v.entries].reverse().find((e) => e.kind === "pi.assistant");
-		const msg = (last?.model ?? [])[0] as AnyMsg | undefined;
+	/**
+	 * At the end of a run (or when re-attached idle): past the threshold, write a handoff note and reset
+	 * the conversation to it. `last` is the newest answer; a reset after it means it was rolled over.
+	 */
+	private async maybeRollover(last: EntryRecord | undefined): Promise<void> {
+		if (last?.kind !== "pi.assistant") return;
+		const msg = (last.model ?? [])[0] as AnyMsg | undefined;
 		const tokens = usageTokens(msg);
 		const threshold = rolloverThreshold(
 			this.model?.contextWindow,

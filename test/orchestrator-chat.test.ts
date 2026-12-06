@@ -458,3 +458,24 @@ test("chats: a session that is not a recorded chat does not take over from the l
 		t.cleanup();
 	}
 });
+
+test("settled: a pending note whose rollover did not run is dispatched again at the next settle", async () => {
+	const t = temp();
+	try {
+		const r = rig(t.dir);
+		const file = sessionFile(t.dir, "o");
+		const c = r.ctx(file, { usage: { tokens: 10, contextWindow: 100_000 } });
+		r.chat.attach(c.c);
+		r.store.setPending(r.chat.current!.id, "NOTE", "e2");
+		r.chat.attach(c.c); // the note is pending (attach schedules once)
+		await new Promise((res) => setTimeout(res, 30));
+		assert.deepEqual(r.sent, [ROLLOVER_COMMAND]);
+		// the dispatched rollover failed or was cancelled: the note is still pending; the next settle retries
+		await r.chat.settled(c.c);
+		await new Promise((res) => setTimeout(res, 30));
+		assert.deepEqual(r.sent, [ROLLOVER_COMMAND, ROLLOVER_COMMAND], "dispatched again");
+		assert.equal(r.completions.length, 0, "the note is not written again");
+	} finally {
+		t.cleanup();
+	}
+});
