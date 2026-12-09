@@ -22,7 +22,8 @@ import { hasGitHubOrigin, repoRoot } from "./core/worktree.ts";
 import { HANDOFF_MESSAGE, OrchestratorChat } from "./orchestrator-chat.ts";
 import { historyTool } from "./history-tool.ts";
 import { DEFAULT_NOTIFY, Escalator } from "./core/escalation.ts";
-import { DEFAULT_INTAKE, IntakeObserver, INTAKE_POLL_MS, intakeTool, repoFromRemote } from "./core/intake.ts";
+import { DEFAULT_INTAKE, DEFAULT_INTAKE_MAX, IntakeObserver, INTAKE_MAX_LIMIT, INTAKE_POLL_MS, intakeTool, resolveOriginRepo } from "./core/intake.ts";
+import { execFile } from "node:child_process";
 import { git } from "./core/worktree.ts";
 import { mountUi } from "./ui/index.ts";
 
@@ -258,7 +259,16 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 				},
 			});
 			// the configured URL (not `remote get-url`, which applies url.*.insteadOf rewrites)
-			const originRepo = () => git(root, ["config", "--get", "remote.origin.url"]).then(repoFromRemote, () => undefined);
+			// an ssh host alias (Host work / HostName github.com) is resolved with `ssh -G <alias>`
+			const sshHostname = (alias: string) =>
+				new Promise<string | undefined>((res) =>
+					execFile("ssh", ["-G", "--", alias], { timeout: 5000 }, (err, out) => res(err ? undefined : /^hostname (\S+)$/m.exec(String(out))?.[1])),
+				);
+			const originRepo = () =>
+				git(root, ["config", "--get", "remote.origin.url"]).then(
+					(url) => resolveOriginRepo(url, sshHostname),
+					() => undefined,
+				);
 			intake = new IntakeObserver({
 				gh,
 				intervalMs: Number(process.env.PI_ORCHESTRATOR_INTAKE_POLL_MS) || INTAKE_POLL_MS,
@@ -274,6 +284,10 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					spawn: (o) => mgr.spawn(o),
 					notifyOrchestrator: (e) => mgr.notifyOrchestrator(e),
 					originRepo,
+					unlinkIssue: (id) => {
+						if (!mgr.isOwner()) mgr.claim();
+						registry.update(id, { issue: undefined });
+					},
 				},
 			});
 			const esc = new Escalator({
@@ -382,7 +396,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 
 	pi.registerCommand("orchestrator", {
 		description:
-			"Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover | intake [poll]",
+			"Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover | intake [poll|retry <n>]",
 		getArgumentCompletions: (prefix) => {
 			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup", "config", "rollover", "intake"];
 			const items = subs.filter((s) => s.startsWith(prefix.trim())).map((s) => ({ value: s, label: s }));
@@ -480,10 +494,14 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					}
 					case "intake": {
 						if (!intake) throw new Error("issue intake is not available");
+						if (rest[0] === "retry") {
+							say(intake.retry(Number(String(rest[1] ?? "").replace(/^#/, ""))));
+							break;
+						}
 						if (rest[0] === "poll") {
 							if (!m.active) throw new Error("turn orchestrator mode on first: intake runs only while it is on");
 							await intake.pollOnce({ force: true });
-						} else if (rest[0]) throw new Error("usage: /orchestrator intake [poll]");
+						} else if (rest[0]) throw new Error("usage: /orchestrator intake [poll | retry <issue>]");
 						say(intake.report());
 						break;
 					}
@@ -497,7 +515,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 							break;
 						}
 						const usage =
-							"usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | intake on|off|label <name|none>|assignee <login|*|none|any> | notify on|off|command <cmd>|command off]";
+							"usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | intake on|off|label <name|none>|assignee <login|*|none|any>|max <n> | notify on|off|command <cmd>|command off]";
 						if (!key) {
 							say(`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%`);
 							break;
@@ -537,7 +555,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 
 function intakeLine(s: IntakeSettings | undefined): string {
 	const i = s ?? DEFAULT_INTAKE;
-	return `intake ${i.enabled ? "on" : "off"} (label ${i.label ? JSON.stringify(i.label) : "any"}, assignee ${i.assignee ?? "any"})`;
+	return `intake ${i.enabled ? "on" : "off"} (label ${i.label ? JSON.stringify(i.label) : "any"}, assignee ${i.assignee ?? "any"}, max ${i.max ?? DEFAULT_INTAKE_MAX} workers)`;
 }
 
 function notifyLine(s: NotifySettings | undefined): string {
@@ -545,17 +563,24 @@ function notifyLine(s: NotifySettings | undefined): string {
 	return `notify ${n.enabled ? "on" : "off"}${n.command ? ` (command: ${n.command})` : ""}`;
 }
 
-/** `config intake on|off | label <name|none> | assignee <login|*|none|any>` */
+/** `config intake on|off | label <name|none> | assignee <login|*|none|any> | max <n>` */
 export function configIntake(m: Pick<Manager, "registry">, args: string[]): string {
 	const cur = { ...DEFAULT_INTAKE, ...m.registry.settings.intake };
 	const [k, v] = args;
-	const usage = "usage: /orchestrator config intake on|off | label <name|none> | assignee <login|*|none|any>";
+	const usage = `usage: /orchestrator config intake on|off | label <name|none> | assignee <login|*|none|any> | max <1-${INTAKE_MAX_LIMIT}>`;
 	if (k === "on" || k === "off") cur.enabled = k === "on";
 	else if (k === "label" && v) cur.label = v === "none" ? undefined : v;
 	else if (k === "assignee" && v) cur.assignee = v === "any" ? undefined : v;
+	else if (k === "max" && v) {
+		const n = Number(v);
+		if (!Number.isInteger(n) || n < 1 || n > INTAKE_MAX_LIMIT) throw new Error(`intake max must be a whole number from 1 to ${INTAKE_MAX_LIMIT}`);
+		cur.max = n;
+	}
 	else if (!k) return intakeLine(cur);
 	else throw new Error(usage);
 	if (!cur.label && !cur.assignee) throw new Error("intake needs a label or an assignee to select issues (both are unset)");
+	if (!cur.label && (cur.assignee === "*" || cur.assignee?.toLowerCase() === "none"))
+		throw new Error(`assignee ${cur.assignee} without a label would select every ${cur.assignee === "*" ? "assigned" : "unassigned"} issue: set a label too`);
 	if ((cur.label ?? "").startsWith("-") || (cur.assignee ?? "").startsWith("-")) throw new Error("label and assignee must not start with \"-\"");
 	m.registry.setSettings({ intake: cur });
 	return intakeLine(cur);

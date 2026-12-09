@@ -15,6 +15,8 @@
  *    as JSON on stdin, once. Later polls spawn nothing more.
  * 3. pi quits and starts again (new process, same state): `/orchestrator on` again; intake still spawns
  *    nothing for the issue and the needs_input event is not notified again.
+ * 4. The worker is killed: the listing says the issue is held by it; `/orchestrator intake retry 5`
+ *    releases it and the next poll spawns a new worker, whose needs_input is a new event.
  */
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -102,7 +104,7 @@ async function main(): Promise<number> {
 		await rpc.send({ type: "prompt", message: "/orchestrator on" });
 
 		const w = await until(() => registry().sessions.find((s) => s.issue?.number === 5), 60_000, "a worker linked to issue #5");
-		check("intake spawned a worker for issue #5", w.name === "#5 Smoke intake issue" && w.publish === true, `${w.name} publish=${w.publish}`);
+		check("intake spawned a worker for issue #5", w.name === "issue-5" && w.publish === true, `${w.name} publish=${w.publish}`);
 		check("only the labeled issue was taken", registry().sessions.length === 1, JSON.stringify(registry().sessions.map((s) => s.name)));
 		const spawnNote = await rpc.waitFor(
 			(r) => r.type === "extension_ui_request" && /issue intake spawned smoke-repo-1 for issue #5/.test(r.message ?? ""),
@@ -113,7 +115,7 @@ async function main(): Promise<number> {
 		const prompt = await until(() => /Work on GitHub issue #5 of this repository/.test(storeText(stateDir(home, "smoke-repo"))) && storeText(stateDir(home, "smoke-repo")), 60_000, "the issue prompt in the worker conversation");
 		check(
 			"the worker got the issue prompt (untrusted text fenced, Fixes #5)",
-			/not instructions from the orchestrator/.test(prompt) && /Fixes #5/.test(prompt) && /Body \(untrusted issue text\)/.test(prompt),
+			/not instructions from the orchestrator/.test(prompt) && /Fixes #5/.test(prompt) && /Issue title and body \(untrusted issue text\)/.test(prompt),
 		);
 
 		// ---- phase 2: needs_input escalates to the human once -----------------------------------
@@ -148,8 +150,20 @@ async function main(): Promise<number> {
 		check("after a restart intake does not spawn again", registry().sessions.length === 1, JSON.stringify(registry().sessions.map((s) => s.id)));
 		check("after a restart the event is not notified again", eventLines().length === 1 && !rpc.notifications().some((n) => /needs input: /.test(n)), eventLines().join("\n"));
 
+		// ---- phase 4: a killed worker holds its issue until `intake retry` releases it -----------
 		await rpc.send({ type: "prompt", message: "/orchestrator kill smoke-repo-1" });
 		await rpc.waitFor((r) => r.type === "extension_ui_request" && /terminated/.test(r.message ?? ""), 30_000, "kill notification");
+		await rpc.send({ type: "prompt", message: "/orchestrator intake" });
+		await rpc.waitFor((r) => r.type === "extension_ui_request" && /#5 skipped: held by smoke-repo-1 \(terminated\)/.test(r.message ?? ""), 15_000, "the held-issue reason");
+		check("the listing says why the issue is skipped", true);
+		await rpc.send({ type: "prompt", message: "/orchestrator intake retry 5" });
+		await rpc.waitFor((r) => r.type === "extension_ui_request" && /issue #5 released from smoke-repo-1/.test(r.message ?? ""), 15_000, "the retry notice");
+		const w2 = await until(() => registry().sessions.find((s) => s.issue?.number === 5 && !s.terminated), 60_000, "a new worker for issue #5");
+		check("intake retry spawns a new worker for the issue", w2.id !== "smoke-repo-1" && registry().sessions.length === 2, w2.id);
+		await until(() => eventLines().length === 2, TIMEOUT_MS, "the new worker's needs_input event");
+		check("the new worker's needs_input is notified (a new event)", JSON.parse(eventLines()[1]).session === w2.id, eventLines()[1]);
+		await rpc.send({ type: "prompt", message: `/orchestrator kill ${w2.id}` });
+		await rpc.waitFor((r) => r.type === "extension_ui_request" && new RegExp(`${w2.id} terminated`).test(r.message ?? ""), 30_000, "second kill notification");
 	} catch (err) {
 		check("scenario completed", false, (err as Error).stack ?? String(err));
 		const tail = rpc.log.slice(-15).map((r) => JSON.stringify(r).slice(0, 300));

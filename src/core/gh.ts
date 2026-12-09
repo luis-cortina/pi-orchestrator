@@ -93,7 +93,7 @@ export interface GhOpenPr {
 export interface IssueFilter {
 	/** Only issues with this label. */
 	label?: string;
-	/** A login (passed to gh as --assignee). "*" and "none" are filtered by the caller. */
+	/** A login or "@me" (passed to gh as --assignee). "*" and "none" are filtered by the caller. */
 	assignee?: string;
 	limit: number;
 }
@@ -322,7 +322,8 @@ export class CliGhClient implements GhClient {
 	}
 
 	async listIssues(cwd: string, repo: string, filter: IssueFilter): Promise<GhIssue[]> {
-		const args = ["issue", "list", "-R", repo, "--state", "open", "--limit", String(filter.limit), "--json", ISSUE_FIELDS];
+		// oldest first, so issues past the first `limit` are reached once older ones are taken
+		const args = ["issue", "list", "-R", repo, "--state", "open", "--search=sort:created-asc", "--limit", String(filter.limit), "--json", ISSUE_FIELDS];
 		if (filter.label) args.push(`--label=${filter.label}`);
 		if (filter.assignee && filter.assignee !== "*" && filter.assignee.toLowerCase() !== "none") args.push(`--assignee=${filter.assignee}`);
 		return JSON.parse((await this.run(cwd, args)) || "[]") as GhIssue[];

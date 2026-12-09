@@ -153,7 +153,6 @@ export interface SessionRecord {
 export interface IssueLink {
 	number: number;
 	url: string;
-	title?: string;
 }
 
 /** A chat within this many percentage points of rolloverAt is shown (and noticed) as close to it. */
