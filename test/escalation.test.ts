@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { type EscalationEvent, Escalator, escalationEvents, KEYS_MAX, type NotifySettings, runCommand, terminalSequence } from "../src/core/escalation.ts";
 import type { PullRequestInfo } from "../src/types.ts";
-import { type Harness, harness } from "./helpers/fixtures.ts";
+import { PrObserver, REPAIR_BUDGET } from "../src/core/pr-observer.ts";
+import { FakeGh, failing, ghPr, ManualClock, passing, pending } from "./helpers/fake-gh.ts";
+import { type Harness, harness, sh } from "./helpers/fixtures.ts";
 
 interface Setup extends Harness {
 	esc: Escalator;
@@ -105,11 +107,11 @@ test("escalation: ready to merge per PR head, stuck reports and the CI repair bu
 		s.registry.update(id, { pr: pr({ state: "merged", headSha: "x", gate: { head: "x", ready: true, reasons: [], at: 5 } }) });
 		assert.deepEqual(s.esc.scan(), [], "a merged PR is not ready to merge");
 
-		s.registry.update(id, { pr: pr(), prFeedback: { url: pr().url, ciNudges: 5, ciStuckReported: true } });
+		s.registry.update(id, { pr: pr(), prFeedback: { url: pr().url, repairs: 5, repairBudgetReported: true } });
 		ev = s.esc.scan();
 		assert.equal(ev.length, 1);
 		assert.equal(ev[0].type, "stuck");
-		assert.match(ev[0].text, /out of CI repair budget/);
+		assert.match(ev[0].text, /out of repair budget on PR #7/);
 
 		s.m.report(id, "stuck", "cannot reproduce");
 		ev = s.esc.scan();
@@ -242,4 +244,63 @@ test("escalation: terminal sequence strips control characters; events derive fro
 	const seq = terminalSequence("a\x07b\x1b]9;c\nd\x1b[31me");
 	assert.equal(seq, "\x07\x1b]9;pi-orchestrator: ab]9;c de\x07");
 	assert.deepEqual(escalationEvents([], "/r"), []);
+});
+
+test("escalation through the real PR observer: the merge gate turning ready notifies exactly once; repair budget too", async () => {
+	const gh = new FakeGh();
+	const h = await harness({ gh });
+	const s = await setup(h);
+	try {
+		const time = { now: Date.now() };
+		const obs = new PrObserver({ target: h.m, gh, notice: () => {}, schedule: new ManualClock().schedule, now: () => time.now });
+		h.m.setActive(true);
+		const id = await worker(s);
+		const branch = h.m.get(id)!.branch;
+		sh(h.repo, `git update-ref refs/remotes/origin/${branch} ${branch}`);
+		const head = sh(h.repo, `git rev-parse ${branch}`);
+		const set = (over: Parameters<typeof ghPr>[0] = {}) => {
+			gh.prs[branch] = [ghPr({ headRefName: branch, headRefOid: head, statusCheckRollup: [passing()], ...over })];
+		};
+		// wired like index.ts: every registry change schedules a scan
+		const stop = h.registry.onChange(() => s.esc.schedule());
+		const settle = () => new Promise((r) => setTimeout(r, 0));
+		s.esc.scan(); // baseline
+		const ready = () => s.notes.filter((n) => /is ready to merge/.test(n.text));
+
+		set({ statusCheckRollup: [pending()] });
+		await obs.poll();
+		await settle();
+		assert.equal(h.m.get(id)?.pr?.gate?.ready, false);
+		assert.equal(ready().length, 0);
+
+		set();
+		await obs.poll();
+		await settle();
+		assert.equal(h.m.get(id)?.pr?.gate?.ready, true, "the observer wrote a ready gate");
+		assert.equal(ready().length, 1);
+		assert.equal(ready()[0].text, `orchestrator: ${id} "feat": PR #7 is ready to merge: https://github.com/o/r/pull/7`);
+		assert.equal(s.term.length, 1);
+
+		await obs.poll();
+		await obs.poll();
+		await settle();
+		assert.equal(ready().length, 1, "polls with the same ready head: no repeat");
+		s.make().scan();
+		assert.equal(ready().length, 1, "nor after a reload");
+
+		// repair budget spent (CI keeps failing on new heads): one stuck notification
+		for (let i = 0; i <= REPAIR_BUDGET; i++) {
+			set({ headRefOid: `${i}`.repeat(40).slice(0, 40), statusCheckRollup: [failing("test", 100 + i, 200 + i)] });
+			gh.logs.test = `failure ${i}`;
+			await obs.poll();
+			h.host.h(id).finish();
+		}
+		await settle();
+		assert.equal(h.m.get(id)?.prFeedback?.repairBudgetReported, true);
+		const stuck = s.notes.filter((n) => /out of repair budget/.test(n.text));
+		assert.equal(stuck.length, 1, s.notes.map((n) => n.text).join("\n"));
+		stop();
+	} finally {
+		s.cleanup();
+	}
 });

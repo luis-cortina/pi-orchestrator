@@ -3,6 +3,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type TSchema, Type } from "typebox";
 import type { ReportKind, SessionRecord } from "../types.ts";
 import type { Manager } from "./manager.ts";
+import { gateSummary } from "./merge-gate.ts";
 
 export const ORCHESTRATOR_TOOL_NAMES = [
 	"orch_spawn",
@@ -15,6 +16,7 @@ export const ORCHESTRATOR_TOOL_NAMES = [
 	"orch_cleanup",
 	"orch_history",
 	"orch_intake",
+	"orch_merge",
 ] as const;
 
 const REPORT_KINDS: ReportKind[] = ["checkpoint", "needs_input", "stuck", "done"];
@@ -42,6 +44,7 @@ export function prSummary(pr: SessionRecord["pr"]): string {
 	parts.push(pr.mergeable);
 	if (pr.behindBase) parts.push("behind");
 	if (pr.reviewDecision !== "none") parts.push(pr.reviewDecision);
+	if (pr.gate && pr.gate.head === pr.headSha) parts.push(pr.gate.ready ? "ready" : "blocked");
 	return parts.join(" ");
 }
 
@@ -130,7 +133,8 @@ export function orchestratorTools(manager: () => Manager): AnyTool[] {
 				const d = await m.describe(p.id);
 				const transcript = d.transcript.map((t) => `${t.role}${t.toolName ? `(${t.toolName})` : ""}: ${t.text.slice(0, 400)}`).join("\n");
 				const { prFeedback: _fb, ...record } = d.record;
-				const pr = d.record.pr ? `\n\npr: ${prSummary(d.record.pr)} ${d.record.pr.url}` : "";
+				const gate = gateSummary(d.record.pr);
+				const pr = d.record.pr ? `\n\npr: ${prSummary(d.record.pr)} ${d.record.pr.url}${gate ? `\n${gate}` : ""}` : "";
 				return ok(
 					`${JSON.stringify(record, null, 2)}${pr}\n\ngit status:\n${d.gitStatus}\n\nrecent transcript:\n${transcript || "(empty)"}`,
 				);
@@ -177,6 +181,24 @@ export function orchestratorTools(manager: () => Manager): AnyTool[] {
 			async execute(_id, p) {
 				const r = m.rename(p.id, p.name);
 				return ok(`${r.id} is now "${r.name}"`);
+			},
+		}),
+		tool({
+			name: "orch_merge",
+			label: "Merge worker PR",
+			description:
+				"Merge a worker's pull request once its merge gate is ready: CI passing on the current head, no changes requested, no unresolved review threads, mergeable, not a draft. " +
+				"Re-checks the gate first and refuses with the reasons when it is not ready; merges pinned to the gated head (gh pr merge --match-head-commit). " +
+				"Afterwards the worker is marked done and terminated, its worktree removed when clean and its merged local branch deleted.",
+			promptSnippet: "Merge a worker's PR whose merge gate is ready",
+			parameters: Type.Object({
+				id: Type.String({ description: "Worker id" }),
+				method: Type.Optional(Type.Unsafe<"squash" | "merge" | "rebase">({ type: "string", enum: ["squash", "merge", "rebase"], description: "Default squash" })),
+			}),
+			async execute(_id, p) {
+				if (p.method !== undefined && !["squash", "merge", "rebase"].includes(p.method)) throw new Error("method must be squash, merge or rebase");
+				const r = await m.merge(p.id, p.method);
+				return ok(r.text, { id: r.id, number: r.number, head: r.head });
 			},
 		}),
 		tool({

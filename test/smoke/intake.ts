@@ -90,6 +90,10 @@ async function main(): Promise<number> {
 		return f && existsSync(f) ? JSON.parse(readFileSync(f, "utf8")) : { sessions: [] };
 	};
 	const eventLines = () => (existsSync(events) ? readFileSync(events, "utf8").split("\n").filter(Boolean) : []);
+	// the worker may legitimately report needs_input again (e.g. after the orchestrator answers it): that is a
+	// new event with a new key. Deduplication means no key is ever notified twice.
+	const eventKeys = () => eventLines().map((l) => JSON.parse(l).key as string);
+	const noRepeats = () => new Set(eventKeys()).size === eventKeys().length;
 	const issueListCalls = () => (existsSync(ghLog) ? readFileSync(ghLog, "utf8").split("\n").filter((l) => l.includes('"issue","list"')).length : 0);
 
 	let rpc = new Rpc(repo, env);
@@ -135,7 +139,9 @@ async function main(): Promise<number> {
 		const calls = issueListCalls();
 		await until(() => issueListCalls() >= calls + 2, 30_000, "two more intake polls");
 		check("later polls spawn nothing more", registry().sessions.length === 1);
-		check("the event was notified once", eventLines().length === 1, eventLines().join("\n"));
+		const firstKey = JSON.parse(ev).key;
+		check("the event was notified once (no key twice)", noRepeats() && eventKeys().filter((k) => k === firstKey).length === 1, eventLines().join("\n"));
+		const beforeRestart = eventKeys().length;
 		await rpc.send({ type: "prompt", message: "/orchestrator intake" });
 		await rpc.waitFor((r) => r.type === "extension_ui_request" && /#5 → smoke-repo-1/.test(r.message ?? ""), 15_000, "/orchestrator intake listing");
 		check("/orchestrator intake lists the issue → worker link", true);
@@ -148,7 +154,11 @@ async function main(): Promise<number> {
 		const after = issueListCalls();
 		await until(() => issueListCalls() >= after + 2, 30_000, "two intake polls after the restart");
 		check("after a restart intake does not spawn again", registry().sessions.length === 1, JSON.stringify(registry().sessions.map((s) => s.id)));
-		check("after a restart the event is not notified again", eventLines().length === 1 && !rpc.notifications().some((n) => /needs input: /.test(n)), eventLines().join("\n"));
+		check(
+			"after a restart no event is notified again",
+			noRepeats() && eventKeys().length === beforeRestart && !rpc.notifications().some((n) => /needs input: /.test(n)),
+			eventLines().join("\n"),
+		);
 
 		// ---- phase 4: a killed worker holds its issue until `intake retry` releases it -----------
 		await rpc.send({ type: "prompt", message: "/orchestrator kill smoke-repo-1" });
@@ -160,8 +170,8 @@ async function main(): Promise<number> {
 		await rpc.waitFor((r) => r.type === "extension_ui_request" && /issue #5 released from smoke-repo-1/.test(r.message ?? ""), 15_000, "the retry notice");
 		const w2 = await until(() => registry().sessions.find((s) => s.issue?.number === 5 && !s.terminated), 60_000, "a new worker for issue #5");
 		check("intake retry spawns a new worker for the issue", w2.id !== "smoke-repo-1" && registry().sessions.length === 2, w2.id);
-		await until(() => eventLines().length === 2, TIMEOUT_MS, "the new worker's needs_input event");
-		check("the new worker's needs_input is notified (a new event)", JSON.parse(eventLines()[1]).session === w2.id, eventLines()[1]);
+		await until(() => eventLines().some((l) => JSON.parse(l).session === w2.id), TIMEOUT_MS, "the new worker's needs_input event");
+		check("the new worker's needs_input is notified (a new event)", noRepeats(), eventLines().join("\n"));
 		await rpc.send({ type: "prompt", message: `/orchestrator kill ${w2.id}` });
 		await rpc.waitFor((r) => r.type === "extension_ui_request" && new RegExp(`${w2.id} terminated`).test(r.message ?? ""), 30_000, "second kill notification");
 	} catch (err) {

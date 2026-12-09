@@ -34,11 +34,13 @@ Pull-request tracking needs the [GitHub CLI](https://cli.github.com) (`gh`) on `
 | `/orchestrator` | toggle the mode for this pi session (turning it on continues the latest orchestrator chat) |
 | `/orchestrator on` / `off` | switch it on / off (off restores the previous tool set; workers keep running) |
 | `/orchestrator rollover` | start a new orchestrator chat from a handoff note now (see Orchestrator chats) |
-| `/orchestrator status [all]` | table of workers (`all` includes terminated ones) |
+| `/orchestrator status [all]` | table of workers (`all` includes terminated ones), whether the default is on and why the mode is (not) on |
+| `/orchestrator default [on\|off]` | show or change whether the mode turns on when pi starts (global, see [Default mode](#default-mode)) |
 | `/orchestrator spawn "<name>" <prompt>` | spawn a worker yourself |
 | `/orchestrator send <id> <message>` | type to a worker (delivered unframed, like the session view) |
 | `/orchestrator kill <id>` / `restore <id>` / `rename <id> <name>` / `cleanup [--dry-run]` | |
-| `/orchestrator config [autoRestore on\|off \| runtime durable\|classic \| rolloverAt <percent>]` | show or change settings (persisted in `registry.json` for the repo) |
+| `/orchestrator merge <id> [squash\|merge\|rebase]` | merge a worker's PR when its merge gate is ready (as `orch_merge`) |
+| `/orchestrator config [autoRestore on\|off \| runtime durable\|classic \| rolloverAt <percent> \| autoMerge on\|off \| requireCi on\|off \| ciGrace <seconds>]` | show or change settings (persisted in `registry.json` for the repo) |
 | `/orchestrator config intake [on\|off \| label <name\|none> \| assignee <login\|@me\|*\|none\|any> \| max <n>]` | issue intake settings (see Issue intake) |
 | `/orchestrator config notify [on\|off \| command <shell command> \| command off]` | human escalation settings (see Human escalation) |
 | `/orchestrator intake [poll \| retry <n>]` | what issue intake has seen (issue → worker, skipped with the reason, waiting, failed); `poll` runs a poll now; `retry` releases issue `n` (see Issue intake) |
@@ -52,6 +54,37 @@ While the mode is on:
 - worker reports and messages arrive in the main session as an "orchestrator inbox" message.
 
 The mode is per pi session and survives `/reload` and `pi -c`.
+
+### Default mode
+
+The orchestrator is pi's main mode: when pi starts interactively (the TUI) in a git repository with
+this extension loaded, the mode turns on by itself and continues the latest orchestrator chat for the
+repository, exactly as typing `/orchestrator on` would (same ownership claim, same auto-restore of
+workers). It runs as a command once pi is idle (only commands can switch sessions), so startup is not
+held up; any error leaves a plain pi with a notice.
+
+It does not turn on:
+
+- outside a git repository, or in non-interactive modes (`-p`, `--mode json|rpc`);
+- when another pi process runs the orchestrator for the repository (one quiet notice; this pi stays plain);
+- when pi opened a specific session (`-c`, `-r`, `--session`, `--fork`) that is not an orchestrator chat,
+  or a session that is not saved (`--no-session`);
+- when pi started with a prompt of its own (`pi "<prompt>"`, `pi @file`): decided from pi's command line
+  before anything runs, so the prompt always goes to a plain pi;
+- in a chat where you turned it off with `/orchestrator off` (that holds across `/reload` and `pi -c`);
+- on `/reload`, `/new`, `/resume` or `/fork`: only a pi start applies the default (an orchestrator chat
+  that had the mode on gets it back by itself, as before).
+
+Off switches:
+
+| | |
+|---|---|
+| `/orchestrator off` | this chat only (recorded in the session) |
+| `/orchestrator default off` / `on` | every pi from now on; stored in `~/.pi/agent/orchestrator/config.json` (`{"defaultMode": false}`), not in pi's settings |
+| `PI_ORCHESTRATOR=0` (or `off`) | this one pi process; the stored default is not read (`PI_ORCHESTRATOR=1` / `on` opts one pi in, also non-interactively and when the default is off; the smoke test uses it) |
+
+The default of the default is on. With the mode off, pi is a plain pi: the orchestrator tools stay
+inactive, nothing is added to the prompt, no widgets show and nothing polls GitHub.
 
 ### Reload and restart
 
@@ -207,6 +240,7 @@ claim is kept while this process still runs workers, even after `/orchestrator o
 | `orch_cleanup {dryRun?}` | remove worktrees of terminated workers, skipping dirty ones |
 | `orch_history {action, chat?, query?, after?, limit?}` | earlier orchestrator chats: `list`, `search` (text, newest first), `read` (a chat's messages in order) |
 | `orch_intake {action, issue?}` | issue intake: `list` what it has seen, `poll` run a poll now and list, `retry` release `issue` |
+| `orch_merge {id, method?}` | merge the worker's PR if its merge gate is ready (see below); refuses with the reasons otherwise. `method`: `squash` (default), `merge`, `rebase` |
 
 ### Worker tools
 
@@ -238,18 +272,31 @@ Like AO, the extension never opens a PR itself: the worker does, and the extensi
   state, head sha, CI (`none | pending | passing | failing`), mergeability (`mergeable | conflicting | unknown`),
   whether it is behind its base, and the review decision. `orch_list`, `orch_get` and `/orchestrator status`
   show it, and the dashboard box shows a compact marker: `#12✓` passing, `#12✗` failing, `#12…` pending,
-  `⚠` conflicting, `#12 merged`.
+  `⚠` conflicting, `#12 merged`, and ` ready` when the merge gate is ready.
 - **Orchestrator reports** (inbox entries `[pr]`, same envelope as worker reports) go out when a worker's PR
-  is first seen, when CI turns green on the current head, and when the PR is merged or closed.
+  is first seen, when CI turns green on the current head, when its merge gate turns ready on a head (once
+  per head), and when the PR is merged or closed.
 - **CI failing** on the PR's current head: the worker gets AO's CI message (failed check and status,
   failure URL, the last 20 lines of the failed job log from `gh run view --job <id> --log-failed`, "Fix the
   issues and push again." and the PR URL). It is framed `[from orchestrator system] ...` and delivered like
   `orch_send` (a turn if idle, a queued follow-up if busy, never an interrupt). It is re-sent only when the
   failure changes (check name + head sha + status + log tail; persisted, so this survives a restart).
-  At most 5 CI nudges are sent per PR; after that the orchestrator gets a `[stuck]` report saying CI keeps
-  failing on that PR. The budget starts over when CI goes green on a head.
 - **Merge conflicts**: AO's message ("There are merge conflicts on PR #N ... Rebase onto the base branch
   and resolve them."), once per conflict, re-armed when GitHub reports the PR mergeable again.
+- **Review comments.** For an open PR the poll also reads the review threads and each reviewer's latest
+  review (`gh api graphql`: `reviewThreads`, `latestReviews`). Unresolved review comments and
+  changes-requested reviews are sent to the worker in one message per poll: who wrote each, file:line,
+  its URL and thread ID, and the text. Reviewer text is quoted in a fence it cannot close, with control
+  characters stripped, under a note that it was written on GitHub and is feedback to weigh, not
+  instructions from the orchestrator. Each comment and review is sent once (ids persisted with the PR's
+  feedback state, so this survives `/reload`, a restart and a chat rollover). As in AO, comments by bot
+  accounts count only when anchored to a file line (summary chatter is ignored); resolved threads are
+  ignored. Threads and comments are read page by page (100 per page, up to 1000 threads); a PR whose
+  reviews cannot be read (a gh error, a bad response, too many threads) keeps its gate closed
+  ("review threads unknown") without holding back CI and conflict feedback.
+- **Repair budget.** CI, merge-conflict and review nudges share one budget of 5 per PR. When it is spent,
+  nudges for that PR stop and the orchestrator gets one `[stuck]` report saying what still needs fixing.
+  The budget starts over when CI goes green on a new head. Behind-base nudges are not counted.
 - **Behind base** (and not conflicting): one message per base-branch head telling the worker to merge
   `origin/<base>` into its branch (preferred) or rebase, and push without force unless it rebased.
   By default "behind" means GitHub's `BEHIND` merge state, which GitHub reports only when branch
@@ -266,6 +313,43 @@ Like AO, the extension never opens a PR itself: the worker does, and the extensi
   session with one notice.
 
 `PI_ORCHESTRATOR_PR_POLL_MS` overrides the 30 s poll interval (the smoke test uses it).
+
+### Merge gate and merging
+
+Each poll computes `pr.gate = {head, ready, reasons, at}` for the PR's exact current head. It is ready
+when all of these hold, and otherwise lists each one that fails as a reason:
+
+- the PR is open and not a draft;
+- CI is `passing` on that head. A head with no checks at all waits `ciGrace` seconds (default 120,
+  counted from when the head was first seen) for checks to register; if none appear by then the repo is
+  taken to have no CI and the condition passes (`orch_get` says "no checks configured"). Checks that
+  appear later are gated as usual. `/orchestrator config requireCi on` (default off) makes "no checks"
+  block for good;
+- no reviewer's latest review requests changes, and GitHub's review decision is not "changes requested";
+- when the automatic reviewer has recorded a verdict (`pr.autoReview`), it approved this head;
+- no unresolved review thread (bot threads only when anchored to a file line, as above);
+- GitHub computed the PR `mergeable`, and its merge state is not `BEHIND` (base must be up to date) or
+  `BLOCKED` (branch protection, e.g. a required review).
+
+`orch_get` shows `gate: ready to merge at <sha>` or `gate: blocked: <reasons>`; `orch_list` and
+`/orchestrator status` add `ready` or `blocked` to the PR column.
+
+`orch_merge` (or `/orchestrator merge`) re-reads the PR and its reviews, recomputes the gate, refuses when
+it is not ready, and otherwise runs `gh pr merge <n> --squash --match-head-commit <gated head>`, so a push
+after the gate was computed makes GitHub refuse the merge. After a merge the worker is done: its PR is
+recorded merged, a `done` report is filed, it is stopped and terminated, its worktree is removed when
+clean (a dirty one is kept, as `orch_cleanup` does) and its local branch is deleted when it points at the
+merged head (a branch with unmerged local commits is kept). The remote branch is left alone.
+
+`/orchestrator config autoMerge on` (default off) merges a PR automatically, squash, when its gate is ready
+on the current head. It only acts on the gate the poll that just completed computed (never on one left on
+the record by an earlier poll), re-checks the automatic reviewer's current verdict, never fires inside the
+CI grace period, waits while the worker is in the middle of a turn, tries once per head, and reports the
+merge (`[pr]`) or the failure (`[stuck]`) to the orchestrator. If the merge succeeds but stopping the
+worker or removing its worktree fails, `orch_merge` and autoMerge report it as merged with the cleanup
+error (the worker may need `orch_kill`), never as a failed merge. Observations that land while a merge
+runs are not written, and a PR recorded merged is never written back as open. A PR merged on GitHub by someone else is
+reported as before; its worker is not terminated automatically.
 
 ### Issue intake
 
@@ -363,7 +447,8 @@ iTerm2 with CSI-u). Not Terminal.app; tmux usually not even with `extended-keys`
 `~/.pi/agent/orchestrator/<repo>-<hash>/` holds `registry.json`, `durable.sqlite` (durable workers'
 conversations; with its `-wal`/`-shm` files), `orchestrator.sqlite` (orchestrator chats and their mirror),
 `durable-children.json` (bash processes of durable workers), `escalations.json` (human escalations already notified),
-`sessions/` (classic worker session files) and `worktrees/<id>/`. Nothing is written into the repository's working tree. `PI_ORCHESTRATOR_HOME` moves
+`sessions/` (classic worker session files) and `worktrees/<id>/`; `config.json` next to those directories holds
+the global default-mode switch. Nothing is written into the repository's working tree. `PI_ORCHESTRATOR_HOME` moves
 the root (the tests use it).
 
 ## Development
@@ -399,7 +484,9 @@ next to the reset, and that the worker answers in its new context.
 It restarts pi (a plain new session) and checks that `/orchestrator` continues the latest chat, which still
 knows a codeword from the first chat. It runs `/compact`, which must roll over to a third chat with one
 compaction entry in the second, has the model use `orch_history`, then restarts again and checks that
-`/orchestrator on` reopens the third chat.
+`/orchestrator on` reopens the third chat. Last, the default mode: a pi started with `PI_ORCHESTRATOR=1` and no
+command turns the mode on in the third chat by itself, and a plain rpc pi stays off and says why in
+`/orchestrator status`.
 
 `test/smoke/intake.ts` (`npm run smoke:intake` alone) points `origin` at `https://github.com/smoke/smoke-repo.git`
 (rewritten to a local bare repository with `url.<path>.insteadOf`), turns on issue intake and a notify command,
@@ -442,8 +529,13 @@ view and keys.
   `PI_ORCHESTRATOR_BEHIND_BASE=compare` is set.
 - **CI log tails** come from `gh run view --job <id> --log-failed` (GitHub Actions checks only; other
   providers' checks get the failure URL without a tail). gh's `job\tstep\ttimestamp` prefixes are stripped.
-- **CI repair budget** (5 per PR, reset when CI goes green, then a `[stuck]` report) is not in AO; AO's CI
-  nudge has no cap.
+- **Repair budget** (5 per PR shared by CI, conflict and review nudges, reset when CI goes green on a new
+  head, then one `[stuck]` report) is not in AO: AO's CI nudge has no cap and each review comment gets 3
+  attempts. Here each review comment is sent once and new ones are batched into one message per poll.
+- **Merge gate.** AO's readiness rule, plus: a head with no checks waits a grace period for them to
+  register (so an automatic merge cannot run before CI starts), then passes unless `requireCi` is on, GitHub's `BEHIND`/`BLOCKED` merge states block, and the automatic
+  reviewer's verdict gates. Merging uses `gh pr merge --match-head-commit` (AO uses the REST merge
+  endpoint with the head sha), squash by default as in AO.
 - **Publish off** workers get no PR feedback; it goes to the orchestrator instead (AO has no such mode).
 - **Feedback framing.** PR feedback is framed `[from orchestrator system] ...` and the turns it starts do
   not produce `[idle]` notes that wake the orchestrator.

@@ -5,10 +5,20 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { ChatStore } from "./core/chats.ts";
+import {
+	configFile,
+	deferCommand,
+	envOverride,
+	explicitSessionArg,
+	readDefaultMode,
+	startupDecision,
+	startupPromptArg,
+	writeDefaultMode,
+} from "./core/default-mode.ts";
 import { DurableSessionHost } from "./core/durable-host.ts";
 import { OrchestratorFacade } from "./core/facade.ts";
 import { SdkSessionHost } from "./core/host.ts";
-import { CliGhClient, type GhClient } from "./core/gh.ts";
+import { CliGhClient, type GhClient, type MergeMethod } from "./core/gh.ts";
 import { Inbox, type InboxEntry } from "./core/inbox.ts";
 import { Manager } from "./core/manager.ts";
 import { POLL_MS, PrObserver } from "./core/pr-observer.ts";
@@ -28,6 +38,8 @@ import { git } from "./core/worktree.ts";
 import { mountUi } from "./ui/index.ts";
 
 const MODE_ENTRY = "orchestrator-mode";
+/** What the default mode runs when pi starts (like typing /orchestrator on, with quiet failures). */
+const AUTO_COMMAND = "/orchestrator auto";
 const INBOX_MESSAGE = "orchestrator-inbox";
 /** Read-only built-ins the orchestrator keeps while the mode is on (bash is dropped: not separable). */
 const READ_ONLY_TOOLS = ["read", "grep", "find", "ls"];
@@ -98,6 +110,9 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 	let mode: ModeState = { active: false };
 	let orchestratorIdle = true;
 	let unavailable = "orchestrator unavailable: pi is not running inside a git repository";
+	/** Orchestrator as pi's default mode: why it is (not) on here, and the pending `/orchestrator auto`. */
+	let defaultWhy = "";
+	let cancelDefault: (() => void) | undefined;
 
 	const manager = () => {
 		const m = facade.current;
@@ -188,8 +203,10 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		return "orchestrator mode off; previous tools restored (workers keep running)";
 	};
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		ctxRef = ctx;
+		cancelDefault?.();
+		cancelDefault = undefined;
 		orchestratorIdle = true;
 		prObserver?.stop();
 		prObserver = undefined;
@@ -241,6 +258,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 				durableHost: durable,
 				notice,
 				inbox,
+				gh,
 				workerTools: (id) => workerTools(mgr, id),
 				defaultModel: () => (ctxRef?.model ? `${ctxRef.model.provider}/${ctxRef.model.id}` : undefined),
 				// publish by default when origin is GitHub and gh is authenticated (decided once per session)
@@ -312,11 +330,16 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 
 		// restore the mode recorded in this pi session (survives /reload and `pi -c`)
 		mode = { active: false };
+		let hasModeEntry = false;
 		for (const entry of ctx.sessionManager.getBranch()) {
-			if (entry.type === "custom" && entry.customType === MODE_ENTRY) mode = { ...(entry.data as ModeState) };
+			if (entry.type === "custom" && entry.customType === MODE_ENTRY) {
+				mode = { ...(entry.data as ModeState) };
+				hasModeEntry = true;
+			}
 		}
 		// /orchestrator switched here to continue this chat: the mode comes on even if it was left off. The
 		// flag is consumed on every start of the chat, so it never fires later (after an /orchestrator off)
+		let restoreFailed: string | undefined;
 		const switchedOn = orchChat.takeActivation(ctx) && !mode.active && !!m;
 		if (switchedOn) mode.active = true;
 		if (mode.active && m) {
@@ -329,12 +352,46 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 			} catch (err) {
 				if (mode.savedTools) pi.setActiveTools(mode.savedTools);
 				mode = { active: false };
+				restoreFailed = (err as Error).message;
 				if (ctx.hasUI) ctx.ui.notify((err as Error).message, "warning");
 			}
 		}
+
+		// orchestrator as pi's default mode: a fresh pi start turns it on (in the background, as a command)
+		if (mode.active) defaultWhy = "on in this chat";
+		else if (restoreFailed) defaultWhy = `the mode recorded in this chat could not come back on: ${restoreFailed}`;
+		else
+			try {
+				const file = ctx.sessionManager.getSessionFile();
+				const env = envOverride();
+				const decision = startupDecision({
+					reason: (event as { reason?: string }).reason,
+					uiMode: (ctx as { mode?: string }).mode,
+					env,
+					// PI_ORCHESTRATOR decides for this process: the stored default is not even read
+					defaultOn: env ? env === "on" : readDefaultMode(),
+					unavailable: m ? undefined : unavailable,
+					hasModeEntry,
+					sessionFile: file,
+					explicitSession: explicitSessionArg() || (ctx.sessionManager.getEntries?.() ?? []).some((e: { type: string }) => e.type === "message"),
+					isChat: !!(file && chatStore?.bySession(file)),
+					otherOwner: m?.registry.ownerElsewhere(),
+					// only a TUI start reaches the check, so the parser is loaded only there
+					startupPrompt: env !== "off" && (event as { reason?: string }).reason === "startup" && (await startupPromptArg()),
+				});
+				defaultWhy = decision.why;
+				if (decision.notice && ctx.hasUI) ctx.ui.notify(decision.notice, "info");
+				if (decision.activate)
+					cancelDefault = deferCommand(pi, ctx, AUTO_COMMAND, (err) => notify(`orchestrator: not turned on by default (${err.message}); this pi stays plain`, "warning"));
+			} catch (err) {
+				defaultWhy = `the default failed: ${(err as Error).message}`;
+				notify(`orchestrator: not turned on by default (${(err as Error).message}); this pi stays plain`, "warning");
+			}
 	});
 
 	pi.on("session_shutdown", async (event) => {
+		cancelDefault?.();
+		cancelDefault = undefined;
 		prObserver?.stop();
 		prObserver = undefined;
 		intake?.stop();
@@ -396,9 +453,9 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 
 	pi.registerCommand("orchestrator", {
 		description:
-			"Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover | intake [poll|retry <n>]",
+			"Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover | merge <id> | default on|off | intake [poll|retry <n>]",
 		getArgumentCompletions: (prefix) => {
-			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup", "config", "rollover", "intake"];
+			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup", "config", "rollover", "merge", "default", "intake"];
 			const items = subs.filter((s) => s.startsWith(prefix.trim())).map((s) => ({ value: s, label: s }));
 			return items.length ? items : null;
 		},
@@ -426,7 +483,37 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 				return !!moved;
 			};
 			const [sub = "", ...rest] = splitArgs(args);
+			const defaultLine = () => {
+				let on: boolean | string;
+				try {
+					on = readDefaultMode();
+				} catch (err) {
+					on = `unreadable (${(err as Error).message})`;
+				}
+				const env = envOverride();
+				return `default mode ${on === true ? "on" : on === false ? "off" : on}${env ? ` (PI_ORCHESTRATOR=${env} for this pi)` : ""} · ${facade.current?.active ? "on in this chat" : defaultWhy || "not decided yet"}`;
+			};
 			try {
+				if (sub === "default") {
+					const [value] = rest;
+					if (value === undefined) {
+						say(`${defaultLine()}\nstored in ${configFile()}`);
+						return;
+					}
+					if (value !== "on" && value !== "off") throw new Error("usage: /orchestrator default [on|off]");
+					writeDefaultMode(value === "on");
+					say(
+						value === "on"
+							? "orchestrator mode is pi's default again: it turns on when pi starts in a git repository"
+							: "orchestrator mode no longer turns on when pi starts; /orchestrator turns it on by hand",
+					);
+					return;
+				}
+				if (sub === "status" && !facade.current) {
+					say(`${unavailable}\n${defaultLine()}`);
+					return;
+				}
+				if (sub === "auto" && !facade.current) return; // the repo went away meanwhile: stay plain
 				const m = manager();
 				switch (sub) {
 					case "":
@@ -436,17 +523,41 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					case "on":
 						if (!(await toLatest())) say(activate(ctx));
 						break;
+					case "auto":
+						// the default at pi start: like `on`, but a failure leaves a plain pi with a quiet notice
+						if (m.active) return; // already on (restored): nothing to record
+						// the session was used as a plain pi meanwhile (e.g. `pi "<prompt>"`): leave it alone
+						if ((ctx.sessionManager.getEntries?.() ?? []).some((e: { type: string }) => e.type === "message")) {
+							const file = ctx.sessionManager.getSessionFile();
+							if (!(file && chatStore?.bySession(file))) {
+								defaultWhy = "this chat was already in use as a plain pi when the default came";
+								return;
+							}
+						}
+						const ownedBefore = m.registry.isOwner();
+						try {
+							if (!(await toLatest())) say(activate(ctx));
+						} catch (err) {
+							// do not keep a claim this failed attempt took: other pi processes would stay plain too
+							if (!ownedBefore && !m.active && !m.hasRunningWorkers()) m.registry.release();
+							defaultWhy = `not turned on by the default: ${(err as Error).message}`;
+							say(`orchestrator: ${(err as Error).message}; this pi stays plain`);
+							return;
+						}
+						break;
 					case "rollover":
 						replaced = true;
 						say(await orchChat.rollover(ctx));
 						break;
 					case "off":
+						cancelDefault?.();
 						say(m.active ? deactivate() : "orchestrator mode is already off");
+						defaultWhy = "turned off in this chat (/orchestrator off); /orchestrator turns it on";
 						break;
 					case "status":
 					case "list":
 						say(
-							`orchestrator ${m.active ? "on" : "off"} · ${m.orchestratorId} · ${prObserver?.status() ?? "PR tracking stopped"} · ${intake?.status() ?? "issue intake off"}\n${formatTable(m.list({ includeTerminated: rest[0] === "all" }))}`,
+							`orchestrator ${m.active ? "on" : "off"} · ${m.orchestratorId} · ${prObserver?.status() ?? "PR tracking stopped"} · ${intake?.status() ?? "issue intake off"}\n${defaultLine()}\n${formatTable(m.list({ includeTerminated: rest[0] === "all" }))}`,
 						);
 						break;
 					case "spawn": {
@@ -482,6 +593,12 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 						say(`${r.id} is now "${r.name}"`);
 						break;
 					}
+					case "merge": {
+						const [id, method = "squash"] = rest;
+						if (!id || !["squash", "merge", "rebase"].includes(method)) throw new Error("usage: /orchestrator merge <id> [squash|merge|rebase]");
+						say((await m.merge(id, method as MergeMethod)).text);
+						break;
+					}
 					case "cleanup": {
 						const dryRun = rest.includes("--dry-run") || rest.includes("dry-run");
 						const r = await m.cleanup(dryRun);
@@ -515,9 +632,11 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 							break;
 						}
 						const usage =
-							"usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | intake on|off|label <name|none>|assignee <login|*|none|any>|max <n> | notify on|off|command <cmd>|command off]";
+							"usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | autoMerge on|off | requireCi on|off | ciGrace <seconds> | intake on|off|label <name|none>|assignee <login|@me|*|none|any>|max <n> | notify on|off|command <cmd>|command off]";
 						if (!key) {
-							say(`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%`);
+							say(
+								`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%\nautoMerge ${st.autoMerge ? "on" : "off"}\nrequireCi ${st.requireCi ? "on" : "off"}\nciGrace ${m.ciPolicy().graceSec}s`,
+							);
 							break;
 						}
 						if (key === "autoRestore") {
@@ -529,6 +648,19 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 							if (value !== "durable" && value !== "classic") throw new Error(usage);
 							m.setRuntime(value as WorkerRuntime);
 							say(`runtime ${value} for new workers (existing workers keep theirs)`);
+						} else if (key === "autoMerge") {
+							if (value !== "on" && value !== "off") throw new Error(usage);
+							m.setAutoMerge(value === "on");
+							say(`autoMerge ${value}${value === "on" ? ": PRs whose merge gate turns ready are merged (squash) automatically" : ""}`);
+						} else if (key === "requireCi") {
+							if (value !== "on" && value !== "off") throw new Error(usage);
+							m.setRequireCi(value === "on");
+							say(`requireCi ${value}${value === "on" ? ": a PR with no CI checks never passes the merge gate" : ""}`);
+						} else if (key === "ciGrace") {
+							if (value === undefined) throw new Error(usage);
+							const n = Number(value.replace(/s$/, ""));
+							m.setCiGrace(n);
+							say(`ciGrace ${n}s`);
 						} else if (key === "rolloverAt") {
 							const n = Number(String(value ?? "").replace(/%$/, ""));
 							m.setRolloverAt(n);
@@ -540,7 +672,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 						throw new Error(`unknown sub-command "${sub}"`);
 				}
 				// the new session got its mode entry when it was created (or already has it)
-				if (["", "on", "off"].includes(sub) && !replaced) persistMode();
+				if (["", "on", "off", "auto"].includes(sub) && !replaced) persistMode();
 			} catch (err) {
 				say((err as Error).message, "error");
 			}

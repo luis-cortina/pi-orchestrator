@@ -4,7 +4,7 @@
  * Events, derived from the worker records whenever the registry changes:
  * - needs_input: a worker's last report is needs_input;
  * - ready_to_merge: a worker's open PR has `pr.gate.ready` (the merge gate is computed elsewhere);
- * - stuck: a worker's last report is stuck, or its PR ran out of CI repair budget (prFeedback.ciStuckReported).
+ * - stuck: a worker's last report is stuck, or its PR ran out of repair budget (prFeedback.repairBudgetReported).
  *
  * Each event has a key (session + report time, PR url + head, ...). A key is acted on once: the keys are
  * persisted in escalations.json next to registry.json, so a /reload, a pi restart or an orchestrator chat
@@ -78,12 +78,13 @@ export function escalationEvents(records: SessionRecord[], repo: string): Escala
 				at: pr.gate.at,
 			});
 		const fb = r.prFeedback;
-		if (pr?.state === "open" && fb?.ciStuckReported && fb.url === pr.url)
+		// the budget starts over when CI turns green on a new head (greenSha): a later exhaustion is a new event
+		if (pr?.state === "open" && fb?.repairBudgetReported && fb.url === pr.url)
 			out.push({
 				...base,
 				type: "stuck",
-				key: `ci_stuck:${r.id}:${pr.url}:${fb.greenSha ?? ""}`,
-				text: `${who} is out of CI repair budget: CI keeps failing on PR #${pr.number}: ${pr.url}`,
+				key: `repair_budget:${r.id}:${pr.url}:${fb.greenSha ?? ""}`,
+				text: `${who} is out of repair budget on PR #${pr.number} (automated CI / conflict / review fixes did not converge): ${pr.url}`,
 				at: pr.observedAt,
 			});
 	}

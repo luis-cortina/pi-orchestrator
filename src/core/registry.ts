@@ -75,6 +75,12 @@ export interface OrchestratorSettings {
 	intake?: import("./intake.ts").IntakeSettings;
 	/** Human escalation (absent = DEFAULT_NOTIFY: on, no command). */
 	notify?: import("./escalation.ts").NotifySettings;
+	/** Merge a worker's PR automatically when its merge gate turns ready (default false). */
+	autoMerge?: boolean;
+	/** A PR with no CI checks never passes the merge gate (default false: it passes after ciGraceSec). */
+	requireCi?: boolean;
+	/** Seconds after a new head during which a PR with no checks waits for them to register (default 120). */
+	ciGraceSec?: number;
 }
 
 export const DEFAULT_SETTINGS: OrchestratorSettings = { autoRestore: true, runtime: "durable", rolloverAt: 70 };
@@ -210,6 +216,11 @@ export class Registry {
 	/** Does this process hold the claim (per the file on disk)? */
 	isOwner(): boolean {
 		return this.readDisk()?.owner?.pid === this.pid;
+	}
+
+	/** Pid of another live pi process that owns the repo's orchestrator (read-only check). */
+	ownerElsewhere(): number | undefined {
+		return this.otherOwner();
 	}
 
 	release(): void {
