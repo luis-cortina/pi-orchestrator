@@ -5,7 +5,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, uptime } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { type Activity, CONTEXT_WARN_POINTS, type DisplayStatus, type SessionRecord, type WorkerRuntime } from "../types.ts";
 
@@ -64,6 +64,8 @@ export function validateName(name: string): string {
 interface Owner {
 	pid: number;
 	startedAt?: number;
+	/** Its start in seconds since boot (os.uptime): unaffected by wall-clock steps where ps etime is boot-relative (Linux). */
+	bootStart?: number;
 	sessionFile?: string;
 }
 
@@ -224,7 +226,8 @@ export class Registry {
 		const takingOver = !this.isMe(disk?.owner);
 		// taking over: what is on disk is newer than anything this process loaded or changed meanwhile
 		if (takingOver) this.load(disk);
-		this.write(disk, { pid: this.pid, ...(this.startedAt !== undefined ? { startedAt: this.startedAt } : {}), sessionFile });
+		const start = this.startedAt !== undefined ? { startedAt: this.startedAt, bootStart: PROCESS_BOOT_START } : {};
+		this.write(disk, { pid: this.pid, ...start, sessionFile });
 		if (takingOver) for (const l of this.listeners) l();
 		return undefined;
 	}
@@ -334,17 +337,38 @@ const PROCESS_STARTED_AT = Math.round(Date.now() - process.uptime() * 1000);
 /** How far the recorded and the observed start time of an owner may differ (ps etime has 1 s resolution). */
 const START_TOLERANCE_MS = 10_000;
 
+/** When this process started, in seconds since boot. */
+const PROCESS_BOOT_START = Math.round(uptime() - process.uptime());
+
+/** What ownerAlive observes (injectable for tests). */
+export interface OwnerProbe {
+	alive: (pid: number) => boolean;
+	/** Seconds since `pid` started (ps etime), undefined when unknown. */
+	age: (pid: number) => number | undefined;
+	/** Wall clock, ms epoch. */
+	now: () => number;
+	/** Seconds since boot. */
+	uptime: () => number;
+}
+
+const SYSTEM_PROBE: OwnerProbe = { alive: pidAlive, age: processAgeSec, now: Date.now, uptime };
+
 /**
- * Is the recorded owner still running? Its pid must be alive and, when its start time was recorded,
- * the process with that pid must have started then: a pid the OS handed to an unrelated process after
- * the owner died (crash, SIGKILL) does not count. If the start time cannot be read, the pid decides.
+ * Is the recorded owner still running? Its pid must be alive, and the process with that pid must have
+ * started when the owner did: a pid the OS handed to an unrelated process after the owner died (crash,
+ * SIGKILL) does not count. The start is compared two ways, on the wall clock (`startedAt`) and since
+ * boot (`bootStart`), and the owner is taken for dead only when every recorded start mismatches. A
+ * wall-clock step shifts at most one of them (ps etime is wall-based on macOS, boot-relative on Linux),
+ * so it cannot make a live owner look dead. When the start time cannot be read, the pid decides.
  */
-export function ownerAlive(o: Owner, now = Date.now()): boolean {
-	if (!pidAlive(o.pid)) return false;
-	if (o.startedAt === undefined) return true;
-	const age = processAgeSec(o.pid);
+export function ownerAlive(o: Owner, probe: OwnerProbe = SYSTEM_PROBE): boolean {
+	if (!probe.alive(o.pid)) return false;
+	const age = probe.age(o.pid);
 	if (age === undefined) return true;
-	return Math.abs(now - age * 1000 - o.startedAt) <= START_TOLERANCE_MS;
+	const checks: boolean[] = [];
+	if (o.startedAt !== undefined) checks.push(Math.abs(probe.now() - age * 1000 - o.startedAt) <= START_TOLERANCE_MS);
+	if (o.bootStart !== undefined) checks.push(Math.abs(probe.uptime() - age - o.bootStart) * 1000 <= START_TOLERANCE_MS);
+	return !checks.length || checks.some(Boolean);
 }
 
 /** Seconds since `pid` started (ps etime), undefined when unknown. */

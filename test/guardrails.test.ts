@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
-import { Registry } from "../src/core/registry.ts";
+import { ownerAlive, Registry } from "../src/core/registry.ts";
 import { ChatStore } from "../src/core/chats.ts";
 import { OrchestratorChat, ROLLOVER_COMMAND } from "../src/orchestrator-chat.ts";
 import { durableHost, EventLog, fauxModels, startOpts } from "./helpers/durable.ts";
@@ -105,6 +105,7 @@ test("bug: a crashed owner whose pid now belongs to an unrelated process does no
 		const disk = diskRegistry(r);
 		assert.equal(disk.owner.pid, process.pid);
 		assert.equal(typeof disk.owner.startedAt, "number", "the new owner records its own start time");
+		assert.equal(typeof disk.owner.bootStart, "number", "and its start since boot");
 	} finally {
 		unrelated.kill();
 		rmSync(dir, { recursive: true, force: true });
@@ -612,4 +613,20 @@ test("stuck: a check that throws inside the timer is caught and noticed, never a
 	} finally {
 		h.cleanup();
 	}
+});
+
+test("pid reuse guard: a wall-clock step never makes a live owner look dead; a reused pid is dead either way", () => {
+	// the owner started at wall 1_000_000 ms, 500 s after boot; now it has run 100 s
+	const owner = { pid: 42, startedAt: 1_000_000, bootStart: 500 };
+	const probe = (o: { now: number; uptime: number; age: number }) => ({ alive: () => true, age: () => o.age, now: () => o.now, uptime: () => o.uptime });
+	assert.equal(ownerAlive(owner, probe({ now: 1_100_000, uptime: 600, age: 100 })), true, "no step");
+	// Linux: ps etime is boot-relative; the wall clock jumped an hour ahead
+	assert.equal(ownerAlive(owner, probe({ now: 1_100_000 + 3_600_000, uptime: 600, age: 100 })), true, "wall step, boot-relative etime");
+	// macOS: etime and uptime both follow the wall clock
+	assert.equal(ownerAlive(owner, probe({ now: 1_100_000 + 3_600_000, uptime: 600 + 3600, age: 100 + 3600 })), true, "wall step, wall-based etime");
+	// a process that started 30 s ago with the owner's pid: both comparisons mismatch
+	assert.equal(ownerAlive(owner, probe({ now: 1_100_000, uptime: 600, age: 30 })), false, "reused pid");
+	assert.equal(ownerAlive(owner, { ...probe({ now: 0, uptime: 0, age: 0 }), age: () => undefined }), true, "start unknown: alive");
+	assert.equal(ownerAlive({ pid: 42 }, probe({ now: 0, uptime: 0, age: 5 })), true, "old record without a start: the pid decides");
+	assert.equal(ownerAlive(owner, { ...probe({ now: 0, uptime: 0, age: 0 }), alive: () => false }), false, "pid gone");
 });

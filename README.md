@@ -143,10 +143,12 @@ interrupted worker the same way).
   backoff is persisted (worker: `rolloverRetry` in `registry.json`; orchestrator: the chat's row in
   `orchestrator.sqlite`), so it survives `/reload` and restarts.
 - **Repository ownership and PID reuse.** The owner record in `registry.json` holds the owner's pid and
-  its process start time. A recorded owner counts as alive only if a process with that pid exists and
-  started at that time (from `ps -o etime`, with 10 s tolerance). A crashed owner whose pid now belongs
-  to an unrelated process therefore no longer blocks a new orchestrator. Records written before this
-  change have no start time and are judged on the pid alone.
+  its process start time, both on the wall clock and in seconds since boot. A recorded owner counts as
+  dead when its pid is gone, or when the process with that pid started at another time by both measures
+  (from `ps -o etime`, with 10 s tolerance). A crashed owner whose pid now belongs to an unrelated
+  process therefore no longer blocks a new orchestrator. A wall-clock step changes at most one of the
+  two measures, so it never makes a live owner look dead. If the start time cannot be read, or the
+  record has none (written before this change), the pid alone decides.
 - **Mode off or shutdown while a worker starts.** `/orchestrator off` keeps the claim while any worker
   is still starting, so the new worker ends up recorded in `registry.json` and keeps running like the
   others. If the repository was released or taken over while the session started, the session is
