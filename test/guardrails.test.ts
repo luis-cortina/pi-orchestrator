@@ -560,3 +560,56 @@ test("rollover backoff is persisted on the worker record and handed to the next 
 		h.cleanup();
 	}
 });
+
+test("stuck: a checkpoint does not end an idle episode: one nudge, then exactly one stuck report", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		const r = await h.m.spawn({ name: "w", prompt: "task" });
+		const handle = h.host.h(r.id);
+		handle.finish("hm");
+		const t0 = Date.now();
+		h.m.checkStuck(t0 + 11 * MIN);
+		assert.equal(handle.sent.length, 2, "nudged");
+		await handle.tool("orch_report", { kind: "checkpoint", note: "still on it" });
+		handle.finish("checkpointed");
+		h.m.checkStuck(t0 + 22 * MIN);
+		h.m.checkStuck(t0 + 40 * MIN);
+		assert.equal(handle.sent.length, 2, "no second nudge");
+		assert.equal(h.m.get(r.id)!.status, "stuck");
+		assert.equal(h.delivered.flatMap((d) => d.entries).filter((e) => e.kind === "stuck").length, 1);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("stuck: a checkpoint ends a no-progress episode (it is progress)", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		const r = await h.m.spawn({ name: "w", prompt: "task" });
+		h.m.checkStuck(Date.now() + 11 * MIN);
+		assert.equal(h.m.get(r.id)!.stuck?.reason, "no_progress");
+		await h.host.h(r.id).tool("orch_report", { kind: "checkpoint", note: "progressing" });
+		assert.equal(h.m.get(r.id)!.stuck, undefined);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("stuck: a check that throws inside the timer is caught and noticed, never an uncaught exception", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		h.m.checkStuck = () => {
+			throw new Error("kaboom");
+		};
+		h.m.setStuckAfter(0.02); // interval 1 s
+		h.m.setActive(true);
+		await sleep(1200);
+		h.m.setActive(false);
+		assert.ok(h.notices.some((n) => /stuck check failed: kaboom/.test(n)), `${h.notices}`);
+	} finally {
+		h.cleanup();
+	}
+});

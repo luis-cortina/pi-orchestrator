@@ -367,10 +367,14 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			live.progressAt = Date.now();
 		}
 		const sticky = kind === "needs_input" || kind === "stuck";
+		// a checkpoint is progress, but it does not settle an idle worker that owes done / needs_input:
+		// that episode goes on (one nudge, then flagged), so answering each nudge with a checkpoint
+		// cannot keep a worker nudged forever and never reported
+		const endsEpisode = kind !== "checkpoint" || r.stuck?.reason !== "idle_unreported";
 		this.d.registry.update(id, {
 			lastReport: { kind, note, at: Date.now() },
 			lastActivityAt: Date.now(),
-			stuck: undefined,
+			...(endsEpisode ? { stuck: undefined } : {}),
 			...(sticky ? { activity: "waiting_input" as const } : {}),
 		});
 		this.d.inbox.add({ kind, from: id, name: r.name, text: note, trigger: kind !== "checkpoint" });
@@ -728,7 +732,14 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		this.stuckTimer = undefined;
 		const after = this.stuckAfterMs();
 		if (!on || !after) return;
-		this.stuckTimer = setInterval(() => this.checkStuck(), Math.max(1000, Math.min(30_000, after / 4)));
+		this.stuckTimer = setInterval(() => {
+			// a timer callback must never throw into the pi host (an uncaught exception)
+			try {
+				this.checkStuck();
+			} catch (err) {
+				this.d.notice?.(`orchestrator: stuck check failed: ${(err as Error).message}`, "warning");
+			}
+		}, Math.max(1000, Math.min(30_000, after / 4)));
 		this.stuckTimer.unref?.();
 	}
 
