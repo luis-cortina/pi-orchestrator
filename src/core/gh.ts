@@ -65,7 +65,41 @@ export interface GhClient {
 	failedLogTail(cwd: string, check: FailedCheck, lines: number): Promise<string | undefined>;
 	/** How many commits `head` is behind `base` (both shas), or undefined when unknown. */
 	behindBy(cwd: string, baseSha: string, headSha: string): Promise<number | undefined>;
+	/** Issue intake: open issues of `repo` ("[host/]owner/repo"), filtered by label / assignee. */
+	listIssues?(cwd: string, repo: string, filter: IssueFilter): Promise<GhIssue[]>;
+	/** Issue intake: open same-repository PRs of `repo`, with the issues they close. */
+	openPrs?(cwd: string, repo: string): Promise<GhOpenPr[]>;
 }
+
+/** The fields of `gh issue list --json` intake reads. */
+export interface GhIssue {
+	number: number;
+	title: string;
+	body?: string;
+	url: string;
+	state?: string;
+	labels?: Array<{ name: string }>;
+	assignees?: Array<{ login: string }>;
+}
+
+export interface GhOpenPr {
+	number: number;
+	url: string;
+	body?: string;
+	isCrossRepository?: boolean;
+	closingIssuesReferences?: Array<{ number: number; url?: string }>;
+}
+
+export interface IssueFilter {
+	/** Only issues with this label. */
+	label?: string;
+	/** A login (passed to gh as --assignee). "*" and "none" are filtered by the caller. */
+	assignee?: string;
+	limit: number;
+}
+
+export const ISSUE_FIELDS = "number,title,body,url,state,labels,assignees";
+export const OPEN_PR_FIELDS = "number,url,body,isCrossRepository,closingIssuesReferences";
 
 // ---- mapping (pure) -------------------------------------------------------------------------
 
@@ -285,6 +319,18 @@ export class CliGhClient implements GhClient {
 			if (err instanceof GhError && err.kind !== "other") throw err;
 			return `<log fetch failed: ${(err as Error).message.split("\n")[0]}>`;
 		}
+	}
+
+	async listIssues(cwd: string, repo: string, filter: IssueFilter): Promise<GhIssue[]> {
+		const args = ["issue", "list", "-R", repo, "--state", "open", "--limit", String(filter.limit), "--json", ISSUE_FIELDS];
+		if (filter.label) args.push(`--label=${filter.label}`);
+		if (filter.assignee && filter.assignee !== "*" && filter.assignee.toLowerCase() !== "none") args.push(`--assignee=${filter.assignee}`);
+		return JSON.parse((await this.run(cwd, args)) || "[]") as GhIssue[];
+	}
+
+	async openPrs(cwd: string, repo: string): Promise<GhOpenPr[]> {
+		const out = await this.run(cwd, ["pr", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", OPEN_PR_FIELDS]);
+		return (JSON.parse(out || "[]") as GhOpenPr[]).filter((p) => p.isCrossRepository === false);
 	}
 
 	async behindBy(cwd: string, baseSha: string, headSha: string): Promise<number | undefined> {

@@ -67,6 +67,8 @@ export interface PullRequestInfo {
 	reviewDecision: ReviewDecision;
 	/** When this was last observed (ms). */
 	observedAt: number;
+	/** Merge gate for the current head (written by the merge gate; read by escalation). */
+	gate?: { head: string; ready: boolean; reasons: string[]; at: number };
 }
 
 /**
@@ -143,6 +145,15 @@ export interface SessionRecord {
 	rollovers?: number;
 	/** Context window use as last reported by the worker's session (absent until known). */
 	context?: ContextUsage;
+	/** The GitHub issue this worker was spawned for by issue intake (never spawned twice per issue). */
+	issue?: IssueLink;
+}
+
+/** A same-repository GitHub issue a worker works on. */
+export interface IssueLink {
+	number: number;
+	url: string;
+	title?: string;
 }
 
 /** A chat within this many percentage points of rolloverAt is shown (and noticed) as close to it. */

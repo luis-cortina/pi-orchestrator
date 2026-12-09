@@ -16,9 +16,14 @@ import { orchestratorPrompt } from "./core/prompts.ts";
 import { Registry } from "./core/registry.ts";
 import { formatTable, ORCHESTRATOR_TOOL_NAMES, orchestratorTools, workerTools } from "./core/tools.ts";
 import type { WorkerRuntime } from "./types.ts";
+import type { NotifySettings } from "./core/escalation.ts";
+import type { IntakeSettings } from "./core/intake.ts";
 import { hasGitHubOrigin, repoRoot } from "./core/worktree.ts";
 import { HANDOFF_MESSAGE, OrchestratorChat } from "./orchestrator-chat.ts";
 import { historyTool } from "./history-tool.ts";
+import { DEFAULT_NOTIFY, Escalator } from "./core/escalation.ts";
+import { DEFAULT_INTAKE, IntakeObserver, INTAKE_POLL_MS, intakeTool, repoFromRemote } from "./core/intake.ts";
+import { git } from "./core/worktree.ts";
 import { mountUi } from "./ui/index.ts";
 
 const MODE_ENTRY = "orchestrator-mode";
@@ -101,6 +106,10 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 
 	for (const t of orchestratorTools(manager)) pi.registerTool({ ...t, defaultActive: false });
 	pi.registerTool({ ...historyTool(() => chatStore), defaultActive: false });
+	/** Issue intake (opt-in) and human escalation; created in session_start like the PR observer. */
+	let intake: IntakeObserver | undefined;
+	let stopEscalation: (() => void) | undefined;
+	pi.registerTool({ ...intakeTool(() => intake), defaultActive: false });
 
 	const notify = (text: string, level: "info" | "warning" | "error") => {
 		try {
@@ -157,6 +166,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		mode.active = true;
 		m.setActive(true);
 		prObserver?.start();
+		intake?.start();
 		startAutoRestore(m);
 		orchChat.attach(ctx);
 		const chat = orchChat.current;
@@ -168,6 +178,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		if (mode.savedTools) pi.setActiveTools(mode.savedTools);
 		mode = { active: false };
 		prObserver?.stop();
+		intake?.stop();
 		orchChat.clearActivation();
 		orchChat.detach();
 		m?.setActive(false);
@@ -181,6 +192,10 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		orchestratorIdle = true;
 		prObserver?.stop();
 		prObserver = undefined;
+		intake?.stop();
+		intake = undefined;
+		stopEscalation?.();
+		stopEscalation = undefined;
 		let m: Manager | undefined;
 		try {
 			let root: string;
@@ -242,6 +257,36 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					else console.error(text);
 				},
 			});
+			// the configured URL (not `remote get-url`, which applies url.*.insteadOf rewrites)
+			const originRepo = () => git(root, ["config", "--get", "remote.origin.url"]).then(repoFromRemote, () => undefined);
+			intake = new IntakeObserver({
+				gh,
+				intervalMs: Number(process.env.PI_ORCHESTRATOR_INTAKE_POLL_MS) || INTAKE_POLL_MS,
+				notice,
+				target: {
+					get active() {
+						return mgr.active;
+					},
+					repoRoot: root,
+					isOwner: () => mgr.isOwner(),
+					settings: () => registry.settings.intake ?? DEFAULT_INTAKE,
+					records: () => registry.all(),
+					spawn: (o) => mgr.spawn(o),
+					notifyOrchestrator: (e) => mgr.notifyOrchestrator(e),
+					originRepo,
+				},
+			});
+			const esc = new Escalator({
+				dir: registry.dir,
+				repo: root,
+				cwd: root,
+				records: () => registry.all(),
+				isOwner: () => registry.isOwner(),
+				settings: () => registry.settings.notify ?? DEFAULT_NOTIFY,
+				notice,
+			});
+			stopEscalation = registry.onChange(() => esc.schedule());
+			esc.schedule();
 		} catch (err) {
 			m = undefined; // not a git repository, or an unreadable registry: the mode is unavailable
 			chatStore?.close();
@@ -278,6 +323,10 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 	pi.on("session_shutdown", async (event) => {
 		prObserver?.stop();
 		prObserver = undefined;
+		intake?.stop();
+		intake = undefined;
+		stopEscalation?.();
+		stopEscalation = undefined;
 		const m = facade.current;
 		if (m) {
 			// marks running workers interrupted (on disk) before disposing them; restored on the next start
@@ -332,9 +381,10 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 	});
 
 	pi.registerCommand("orchestrator", {
-		description: "Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover",
+		description:
+			"Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover | intake [poll]",
 		getArgumentCompletions: (prefix) => {
-			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup", "config", "rollover"];
+			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup", "config", "rollover", "intake"];
 			const items = subs.filter((s) => s.startsWith(prefix.trim())).map((s) => ({ value: s, label: s }));
 			return items.length ? items : null;
 		},
@@ -382,7 +432,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					case "status":
 					case "list":
 						say(
-							`orchestrator ${m.active ? "on" : "off"} · ${m.orchestratorId} · ${prObserver?.status() ?? "PR tracking stopped"}\n${formatTable(m.list({ includeTerminated: rest[0] === "all" }))}`,
+							`orchestrator ${m.active ? "on" : "off"} · ${m.orchestratorId} · ${prObserver?.status() ?? "PR tracking stopped"} · ${intake?.status() ?? "issue intake off"}\n${formatTable(m.list({ includeTerminated: rest[0] === "all" }))}`,
 						);
 						break;
 					case "spawn": {
@@ -428,10 +478,26 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 						);
 						break;
 					}
+					case "intake": {
+						if (!intake) throw new Error("issue intake is not available");
+						if (rest[0] === "poll") {
+							if (!m.active) throw new Error("turn orchestrator mode on first: intake runs only while it is on");
+							await intake.pollOnce({ force: true });
+						} else if (rest[0]) throw new Error("usage: /orchestrator intake [poll]");
+						say(intake.report());
+						break;
+					}
 					case "config": {
 						const [key, value] = rest;
 						const st = m.registry.settings;
-						const usage = "usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent>]";
+						if (key === "intake" || key === "notify") {
+							if (!m.isOwner()) m.claim();
+							say(key === "intake" ? configIntake(m, rest.slice(1)) : configNotify(m, firstArg(firstArg(args)[1])[1]));
+							if (key === "intake" && m.active) intake?.pollOnce({ force: true }).catch(() => {});
+							break;
+						}
+						const usage =
+							"usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | intake on|off|label <name|none>|assignee <login|*|none|any> | notify on|off|command <cmd>|command off]";
 						if (!key) {
 							say(`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%`);
 							break;
@@ -465,4 +531,44 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 
 	// ---- UI MOUNT POINT (src/ui is owned by the UI worker) ----
 	mountUi(pi, facade);
+}
+
+// ---- issue intake / escalation settings (`/orchestrator config intake|notify ...`) ----
+
+function intakeLine(s: IntakeSettings | undefined): string {
+	const i = s ?? DEFAULT_INTAKE;
+	return `intake ${i.enabled ? "on" : "off"} (label ${i.label ? JSON.stringify(i.label) : "any"}, assignee ${i.assignee ?? "any"})`;
+}
+
+function notifyLine(s: NotifySettings | undefined): string {
+	const n = s ?? DEFAULT_NOTIFY;
+	return `notify ${n.enabled ? "on" : "off"}${n.command ? ` (command: ${n.command})` : ""}`;
+}
+
+/** `config intake on|off | label <name|none> | assignee <login|*|none|any>` */
+export function configIntake(m: Pick<Manager, "registry">, args: string[]): string {
+	const cur = { ...DEFAULT_INTAKE, ...m.registry.settings.intake };
+	const [k, v] = args;
+	const usage = "usage: /orchestrator config intake on|off | label <name|none> | assignee <login|*|none|any>";
+	if (k === "on" || k === "off") cur.enabled = k === "on";
+	else if (k === "label" && v) cur.label = v === "none" ? undefined : v;
+	else if (k === "assignee" && v) cur.assignee = v === "any" ? undefined : v;
+	else if (!k) return intakeLine(cur);
+	else throw new Error(usage);
+	if (!cur.label && !cur.assignee) throw new Error("intake needs a label or an assignee to select issues (both are unset)");
+	if ((cur.label ?? "").startsWith("-") || (cur.assignee ?? "").startsWith("-")) throw new Error("label and assignee must not start with \"-\"");
+	m.registry.setSettings({ intake: cur });
+	return intakeLine(cur);
+}
+
+/** `config notify on|off | command <cmd> | command off`; `rawRest` is the text after "notify". */
+export function configNotify(m: Pick<Manager, "registry">, rawRest: string): string {
+	const cur = { ...DEFAULT_NOTIFY, ...m.registry.settings.notify };
+	const [k, cmd] = firstArg(rawRest);
+	if (k === "on" || k === "off") cur.enabled = k === "on";
+	else if (k === "command" && cmd.trim()) cur.command = cmd.trim() === "off" ? undefined : cmd.trim();
+	else if (!k) return notifyLine(cur);
+	else throw new Error("usage: /orchestrator config notify on|off | command <shell command> | command off");
+	m.registry.setSettings({ notify: cur });
+	return notifyLine(cur);
 }

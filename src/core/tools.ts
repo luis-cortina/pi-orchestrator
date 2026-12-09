@@ -14,6 +14,7 @@ export const ORCHESTRATOR_TOOL_NAMES = [
 	"orch_rename",
 	"orch_cleanup",
 	"orch_history",
+	"orch_intake",
 ] as const;
 
 const REPORT_KINDS: ReportKind[] = ["checkpoint", "needs_input", "stuck", "done"];

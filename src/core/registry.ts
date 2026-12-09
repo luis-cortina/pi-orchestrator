@@ -71,6 +71,10 @@ export interface OrchestratorSettings {
 	runtime: WorkerRuntime;
 	/** Context use (percent of the model's window) at which a chat rolls over to a handoff note (default 70). */
 	rolloverAt: number;
+	/** Issue intake (absent = DEFAULT_INTAKE: off, label "agent"). */
+	intake?: import("./intake.ts").IntakeSettings;
+	/** Human escalation (absent = DEFAULT_NOTIFY: on, no command). */
+	notify?: import("./escalation.ts").NotifySettings;
 }
 
 export const DEFAULT_SETTINGS: OrchestratorSettings = { autoRestore: true, runtime: "durable", rolloverAt: 70 };

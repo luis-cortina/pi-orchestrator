@@ -25,6 +25,8 @@ export interface SpawnOptions {
 	base?: string;
 	/** Push the branch and open a PR when done. Default: deps.publishDefault(). */
 	publish?: boolean;
+	/** Issue intake: the GitHub issue this worker is for (persisted on the record). */
+	issue?: import("../types.ts").IssueLink;
 }
 
 /** Prefix of PR feedback-loop messages to workers (CI failures, conflicts, base updates). */
@@ -241,6 +243,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			base: await wt.prBaseFor(reg.repoRoot, startPoint),
 			publish,
 			runtime,
+			...(opts.issue ? { issue: opts.issue } : {}),
 		});
 		try {
 			await this.startSession(id);
@@ -251,7 +254,8 @@ export class Manager implements Orchestrator, PrObserverTarget {
 				await wt.removeWorktree(reg.repoRoot, worktreePath).catch(() => {});
 				if (newBranch) await wt.deleteBranch(reg.repoRoot, branch).catch(() => {});
 			}
-			reg.update(id, { terminated: true, activity: "exited", index: 0 });
+			// a worker that never started does not hold its issue (intake may spawn for it again)
+			reg.update(id, { terminated: true, activity: "exited", index: 0, issue: undefined });
 			throw err;
 		}
 		this.deliver(id, opts.prompt, "orchestrator", { text: opts.prompt, from: "orchestrator", fromId: this.orchestratorId, at: Date.now() });

@@ -1,0 +1,245 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { type EscalationEvent, Escalator, escalationEvents, KEYS_MAX, type NotifySettings, runCommand, terminalSequence } from "../src/core/escalation.ts";
+import type { PullRequestInfo } from "../src/types.ts";
+import { type Harness, harness } from "./helpers/fixtures.ts";
+
+interface Setup extends Harness {
+	esc: Escalator;
+	settings: NotifySettings;
+	notes: Array<{ text: string; level: string }>;
+	term: string[];
+	ran: Array<{ command: string; event: EscalationEvent }>;
+	make(): Escalator;
+}
+
+async function setup(h?: Harness): Promise<Setup> {
+	h ??= await harness();
+	h.m.claim();
+	const out = { ...h, settings: { enabled: true } as NotifySettings, notes: [], term: [], ran: [] } as unknown as Setup;
+	out.make = () =>
+		new Escalator({
+			dir: h!.registry.dir,
+			repo: h!.repo,
+			cwd: h!.repo,
+			records: () => h!.registry.all(),
+			isOwner: () => h!.registry.isOwner(),
+			settings: () => out.settings,
+			notice: (text, level) => out.notes.push({ text, level }),
+			terminal: (seq) => out.term.push(seq),
+			run: async (command, event) => {
+				out.ran.push({ command, event });
+				return undefined;
+			},
+		});
+	out.esc = out.make();
+	return out;
+}
+
+const pr = (over: Partial<PullRequestInfo> = {}): PullRequestInfo => ({
+	number: 7,
+	url: "https://github.com/o/r/pull/7",
+	state: "open",
+	draft: false,
+	headSha: "abc",
+	ci: "passing",
+	mergeable: "mergeable",
+	behindBase: false,
+	reviewDecision: "none",
+	observedAt: 5,
+	...over,
+});
+
+async function worker(s: Setup, name = "feat") {
+	const r = await s.m.spawn({ name, prompt: "task", publish: true });
+	s.host.h(r.id).finish();
+	return r.id;
+}
+
+test("escalation: a needs_input report notifies once, also across a reload", async () => {
+	const s = await setup();
+	try {
+		const id = await worker(s);
+		assert.deepEqual(s.esc.scan(), [], "first scan here: baseline only");
+		assert.ok(existsSync(join(s.registry.dir, "escalations.json")));
+		s.m.report(id, "needs_input", "which database?\nplease advise");
+		const ev = s.esc.scan();
+		assert.equal(ev.length, 1);
+		assert.equal(ev[0].type, "needs_input");
+		assert.deepEqual(s.notes, [{ text: `orchestrator: ${id} "feat" needs input: which database? please advise`, level: "warning" }]);
+		assert.equal(s.term.length, 1);
+		assert.match(s.term[0], /^\x07\x1b\]9;pi-orchestrator: .*needs input.*\x07$/);
+		assert.deepEqual(s.esc.scan(), [], "not again");
+		assert.deepEqual(s.make().scan(), [], "a new Escalator (reload) reads the persisted keys");
+		// a new report is a new event
+		s.m.report(id, "checkpoint", "working");
+		assert.deepEqual(s.esc.scan(), []);
+		await new Promise((r) => setTimeout(r, 2));
+		s.m.report(id, "needs_input", "again?");
+		assert.equal(s.esc.scan().length, 1);
+		assert.equal(s.notes.length, 2);
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("escalation: ready to merge per PR head, stuck reports and the CI repair budget", async () => {
+	const s = await setup();
+	try {
+		const id = await worker(s);
+		s.esc.scan();
+		s.registry.update(id, { pr: pr({ gate: { head: "abc", ready: false, reasons: ["ci pending"], at: 1 } }) });
+		assert.deepEqual(s.esc.scan(), []);
+		s.registry.update(id, { pr: pr({ gate: { head: "abc", ready: true, reasons: [], at: 2 } }) });
+		let ev = s.esc.scan();
+		assert.equal(ev.length, 1);
+		assert.equal(ev[0].type, "ready_to_merge");
+		assert.equal(ev[0].text, `${id} "feat": PR #7 is ready to merge: https://github.com/o/r/pull/7`);
+		assert.equal(s.notes.at(-1)?.level, "info");
+		s.registry.update(id, { pr: pr({ gate: { head: "abc", ready: true, reasons: [], at: 3 } }) });
+		assert.deepEqual(s.esc.scan(), [], "same head: once");
+		s.registry.update(id, { pr: pr({ headSha: "def", gate: { head: "def", ready: true, reasons: [], at: 4 } }) });
+		assert.equal(s.esc.scan().length, 1, "a new head that is ready again notifies again");
+		s.registry.update(id, { pr: pr({ state: "merged", headSha: "x", gate: { head: "x", ready: true, reasons: [], at: 5 } }) });
+		assert.deepEqual(s.esc.scan(), [], "a merged PR is not ready to merge");
+
+		s.registry.update(id, { pr: pr(), prFeedback: { url: pr().url, ciNudges: 5, ciStuckReported: true } });
+		ev = s.esc.scan();
+		assert.equal(ev.length, 1);
+		assert.equal(ev[0].type, "stuck");
+		assert.match(ev[0].text, /out of CI repair budget/);
+
+		s.m.report(id, "stuck", "cannot reproduce");
+		ev = s.esc.scan();
+		assert.deepEqual(
+			ev.map((e) => [e.type, e.note]),
+			[["stuck", "cannot reproduce"]],
+		);
+		// done / checkpoint never escalate
+		s.m.report(id, "done", "finished");
+		assert.deepEqual(s.esc.scan(), []);
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("escalation: notify off silences (events are recorded, not replayed); not owner = nothing", async () => {
+	const s = await setup();
+	try {
+		const id = await worker(s);
+		s.esc.scan();
+		s.settings.enabled = false;
+		s.m.report(id, "needs_input", "q1");
+		assert.equal(s.esc.scan().length, 1);
+		assert.equal(s.notes.length, 0);
+		assert.equal(s.term.length, 0);
+		s.settings.enabled = true;
+		assert.deepEqual(s.esc.scan(), [], "not replayed when turned back on");
+
+		s.registry.release();
+		await new Promise((r) => setTimeout(r, 2));
+		s.m.report(id, "needs_input", "q2");
+		assert.deepEqual(s.esc.scan(), [], "another process owns the repo (or nobody)");
+		s.m.claim(); // takes over what is on disk (a non-owner's change is not written)
+		await new Promise((r) => setTimeout(r, 2));
+		s.m.report(id, "needs_input", "q2b");
+		assert.equal(s.esc.scan().length, 1, "the owner notifies it");
+		// terminated workers never escalate
+		s.registry.update(id, { terminated: true });
+		await new Promise((r) => setTimeout(r, 2));
+		s.registry.update(id, { lastReport: { kind: "needs_input", note: "q3", at: Date.now() } });
+		assert.deepEqual(s.esc.scan(), []);
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("escalation: the command gets the event as JSON on stdin; registry changes schedule scans", async () => {
+	const s = await setup();
+	try {
+		const id = await worker(s);
+		s.esc.scan();
+		s.settings.command = "my-notifier --flag";
+		s.m.report(id, "needs_input", "x");
+		s.esc.scan();
+		await s.esc.idle();
+		assert.equal(s.ran.length, 1);
+		assert.equal(s.ran[0].command, "my-notifier --flag");
+		assert.equal(s.ran[0].event.session, id);
+
+		// wired to registry changes (as index.ts does), coalesced into one scan per burst
+		const stop = s.registry.onChange(() => s.esc.schedule());
+		await new Promise((r) => setTimeout(r, 2));
+		s.m.report(id, "needs_input", "y");
+		s.registry.update(id, { name: "renamed" });
+		await new Promise((r) => setTimeout(r, 0));
+		stop();
+		assert.equal(s.ran.length, 2);
+		assert.equal(s.ran[1].event.note, "y");
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("escalation: an unreadable key file starts over; keys are bounded", async () => {
+	const s = await setup();
+	try {
+		const id = await worker(s);
+		writeFileSync(join(s.registry.dir, "escalations.json"), "{nope");
+		s.m.report(id, "needs_input", "q");
+		assert.equal(s.esc.scan().length, 1);
+		const keys = Array.from({ length: KEYS_MAX + 10 }, (_, i) => `k${i}`);
+		writeFileSync(join(s.registry.dir, "escalations.json"), JSON.stringify({ version: 1, keys }));
+		await new Promise((r) => setTimeout(r, 2));
+		s.m.report(id, "needs_input", "q2");
+		s.esc.scan();
+		const saved = JSON.parse(readFileSync(join(s.registry.dir, "escalations.json"), "utf8")).keys as string[];
+		assert.equal(saved.length, KEYS_MAX);
+		assert.match(saved.at(-1)!, /^needs_input:/);
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("escalation: runCommand never puts event text in the command line, reports failures", async () => {
+	const s = await setup();
+	try {
+		const out = join(s.repo, "..", "event.json");
+		const evil = "$(touch pwned) `touch pwned2`; touch pwned3";
+		const ev: EscalationEvent = { type: "needs_input", key: "k", session: "w-1", name: evil, text: evil, note: evil, repo: s.repo, at: 1 };
+		assert.equal(await runCommand(`cat > ${JSON.stringify(out)}`, ev, s.repo), undefined);
+		assert.deepEqual(JSON.parse(readFileSync(out, "utf8")), ev);
+		for (const f of ["pwned", "pwned2", "pwned3"]) assert.equal(existsSync(join(s.repo, f)), false);
+		assert.match((await runCommand("echo oops >&2; exit 3", ev, s.repo))!, /exited with 3: oops/);
+		assert.equal(await runCommand("true", ev, s.repo), undefined, "a command that ignores stdin is fine");
+		assert.match((await runCommand("sleep 5", ev, s.repo, 100))!, /timed out/);
+
+		// a failing command becomes a warning notice
+		const esc = new Escalator({
+			dir: s.registry.dir,
+			repo: s.repo,
+			cwd: s.repo,
+			records: () => s.registry.all(),
+			isOwner: () => true,
+			settings: () => ({ enabled: true, command: "exit 1" }),
+			notice: (text, level) => s.notes.push({ text, level }),
+			terminal: () => {},
+		});
+		const id = await worker(s);
+		esc.scan();
+		s.m.report(id, "needs_input", "q");
+		esc.scan();
+		await esc.idle();
+		assert.match(s.notes.at(-1)!.text, /notify command failed for needs_input .*: exited with 1/);
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("escalation: terminal sequence strips control characters; events derive from records", () => {
+	const seq = terminalSequence("a\x07b\x1b]9;c\nd\x1b[31me");
+	assert.equal(seq, "\x07\x1b]9;pi-orchestrator: ab]9;c de\x07");
+	assert.deepEqual(escalationEvents([], "/r"), []);
+});
