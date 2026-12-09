@@ -490,3 +490,50 @@ test("intake: at most `max` live intake workers; the rest wait without backoff",
 		s.cleanup();
 	}
 });
+
+test("intake: a worker whose PR is merged or closed does not count toward max", async () => {
+	const s = await setup(undefined, { max: 1 });
+	try {
+		s.gh.issues = [issue(1), issue(2), issue(3)];
+		await s.intake.pollOnce();
+		assert.deepEqual(
+			s.spawns.map((o) => o.issue?.number),
+			[1],
+		);
+		const pr = (state: "open" | "merged" | "closed", n: number) => ({
+			number: n,
+			url: `https://github.com/o/r/pull/${n}`,
+			state,
+			draft: false,
+			headSha: "a",
+			ci: "passing" as const,
+			mergeable: "mergeable" as const,
+			behindBase: false,
+			reviewDecision: "none" as const,
+			observedAt: 1,
+		});
+		const w1 = s.m.list().find((r) => r.issue?.number === 1)!;
+		s.registry.update(w1.id, { pr: pr("open", 11) });
+		await s.intake.pollOnce();
+		assert.equal(s.spawns.length, 1, "an open PR still holds the slot");
+		s.registry.update(w1.id, { pr: pr("merged", 11) });
+		await s.intake.pollOnce();
+		assert.deepEqual(
+			s.spawns.map((o) => o.issue?.number),
+			[1, 2],
+			"merged externally (worker not killed): the slot is free",
+		);
+		const w2 = s.m.list().find((r) => r.issue?.number === 2)!;
+		s.registry.update(w2.id, { pr: pr("closed", 12) });
+		await s.intake.pollOnce();
+		assert.deepEqual(
+			s.spawns.map((o) => o.issue?.number),
+			[1, 2, 3],
+			"closed without merging: free too",
+		);
+		await s.intake.pollOnce();
+		assert.equal(s.spawns.length, 3, "issue #1 is still held (never twice)");
+	} finally {
+		s.cleanup();
+	}
+});

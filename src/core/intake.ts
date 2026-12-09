@@ -8,7 +8,7 @@
  *   registry.json, and any record with it (also a killed one) blocks another spawn.
  * - Skipped: issues that already have an open same-repository PR closing them, issues of another
  *   repository (only the origin repository's issues are listed, and each issue URL is checked).
- * - At most `max` live intake workers (records with `issue`, not terminated; default 2): past it the remaining
+ * - At most `max` live intake workers (records with `issue`, not terminated, PR not merged or closed; default 2): past it the remaining
  *   issues wait for a later poll (no backoff), so turning intake on never starts a burst of workers.
  * - A spawn refused for capacity (Error with code "capacity") is retried on a later poll; the rest of
  *   that poll is skipped (no backoff). Other spawn errors and gh errors back off (INTAKE_BACKOFF_MS).
@@ -178,6 +178,14 @@ export function issueWorkerName(issue: Pick<GhIssue, "number">): string {
 	return `issue-${issue.number}`;
 }
 
+/**
+ * Does this record use a slot of `intake max`? A live intake worker whose PR is still open (or not opened
+ * yet). One whose PR was merged or closed is done with the issue even if nobody killed it.
+ */
+export function countsTowardMax(r: SessionRecord): boolean {
+	return !!r.issue && !r.terminated && r.pr?.state !== "merged" && r.pr?.state !== "closed";
+}
+
 export class IntakeObserver {
 	private readonly o: IntakeOptions;
 	private running = false;
@@ -274,7 +282,7 @@ export class IntakeObserver {
 			for (const r of t.records()) if (r.issue) linked.set(r.issue.number, r);
 			let prRefs: Map<number, number> | undefined;
 			const max = s.max ?? DEFAULT_INTAKE_MAX;
-			let live = t.records().filter((r) => r.issue && !r.terminated).length;
+			let live = t.records().filter(countsTowardMax).length;
 			for (const issue of issues.sort((a, b) => a.number - b.number)) {
 				if ((issue.state ?? "OPEN").toUpperCase() !== "OPEN") continue;
 				const mark = (state: SeenIssue["state"], detail: string) =>

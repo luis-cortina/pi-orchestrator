@@ -278,7 +278,8 @@ selected issue.
 - **Selection.** `label` (default `agent`; `none` = any label) and `assignee` (a login, `@me` = the gh user,
   `*` = assigned to anyone, `none` = unassigned, `any` = no filter, the default). At least one of the two must
   be set, and `*` / `none` need a label (alone they would select every assigned / unassigned issue).
-- **Bound.** At most `max` live intake workers (records with an issue that are not terminated; default 2, 1-20,
+- **Bound.** At most `max` live intake workers (records with an issue that are not terminated and whose PR is
+  not merged or closed; default 2, 1-20,
   `config intake max <n>`). Past it the remaining issues are listed `waiting` and wait for a later poll, without
   backoff. Workers spawned by hand do not count.
 - **Only this repository.** The repository is taken from `origin`'s configured URL (github.com or a GitHub
