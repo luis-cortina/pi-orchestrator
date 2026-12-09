@@ -11,6 +11,7 @@ import {
 	readDefaultMode,
 	type StartupFacts,
 	startupDecision,
+	startupPromptArg,
 	writeDefaultMode,
 } from "../src/core/default-mode.ts";
 import { Registry } from "../src/core/registry.ts";
@@ -54,6 +55,7 @@ test("default mode: every case that stays a plain pi says why", () => {
 		[{ sessionFile: undefined }, /not saved/],
 		[{ explicitSession: true }, /specific session that is not an orchestrator chat/],
 		[{ otherOwner: 4242 }, /another pi process \(pid 4242\)/],
+		[{ startupPrompt: true }, /started with a prompt of its own/],
 	];
 	for (const [facts, why] of cases) {
 		const d = startupDecision({ ...fresh, ...facts });
@@ -70,7 +72,28 @@ test("default mode: PI_ORCHESTRATOR values and session flags", () => {
 	for (const v of ["1", "on", "true", "yes"]) assert.equal(envOverride(v), "on", v);
 	for (const v of [undefined, "", " ", "maybe"]) assert.equal(envOverride(v), undefined, String(v));
 	for (const a of ["-c", "--continue", "-r", "--resume", "--session", "--fork"]) assert.equal(explicitSessionArg(["node", "pi", a, "x"]), true, a);
+	assert.equal(explicitSessionArg(["node", "pi", "--session=/s/x.jsonl"]), true);
+	assert.equal(explicitSessionArg(["node", "pi", "--fork=/s/x.jsonl"]), true);
 	assert.equal(explicitSessionArg(["node", "pi", "--session-dir", "/s", "--model", "m"]), false);
+	assert.equal(explicitSessionArg(["node", "pi", "--session-dir=/s"]), false);
+});
+
+test("default mode: a startup prompt is found with pi's own argument parser", async () => {
+	assert.equal(await startupPromptArg([]), false);
+	assert.equal(await startupPromptArg(["fix the bug"]), true);
+	assert.equal(await startupPromptArg(["@notes.md"]), true);
+	assert.equal(await startupPromptArg(["-e", "/ext", "--model", "m/x", "--thinking", "off", "--session-dir", "/s"]), false, "flag values are not prompts");
+	assert.equal(await startupPromptArg(["--model", "m/x", "do it"]), true);
+	assert.equal(await startupPromptArg(["--", "-dashes are a prompt"]), true);
+	// without pi's parser: any non-flag argument counts (cautious: stay plain)
+	assert.equal(await startupPromptArg(["--no-session"], null), false);
+	assert.equal(await startupPromptArg(["fix"], null), true);
+	assert.equal(await startupPromptArg(["-e", "/ext", "--model", "m/x", "--session-dir", "/s"], null), false, "known flag values are skipped");
+	assert.equal(await startupPromptArg(["-e", "/ext", "do it"], null), true);
+	assert.equal(await startupPromptArg(["--", "x"], null), true);
+	assert.equal(await startupPromptArg(["fix"], () => {
+		throw new Error("parser broke");
+	}), true);
 });
 
 test("default mode: the persistent switch lives in the orchestrator home, on when never set", () => {
@@ -259,6 +282,114 @@ test("extension: a session used as a plain pi before the deferred command (pi \"
 		assert.deepEqual(pi.entries, []);
 		await pi.cmd("status", ctx);
 		assert.match(notes.at(-1)!.text, /already in use as a plain pi/);
+		await pi.emit("session_shutdown", ctx, { reason: "quit" });
+	});
+	t.cleanup();
+});
+
+test("extension: pi started with a prompt never defers the command, even when pi is idle before submitting it", async () => {
+	const t = tempRepo();
+	const argv = process.argv;
+	await withEnv(t, undefined, async () => {
+		for (const args of [["fix the bug"], ["@notes.md"], ["--model", "m/x", "do it"]]) {
+			process.argv = [argv[0], "/usr/bin/pi", ...args];
+			try {
+				const pi = fakePi();
+				orchestratorExtension(pi.api as never, { gh: new FakeGh() });
+				// idle and no messages yet: exactly the window before pi submits its startup prompt
+				const { ctx, notes } = makeCtx({ cwd: t.repo });
+				await pi.emit("session_start", ctx, { reason: "startup" });
+				await tick();
+				assert.deepEqual(pi.sent, [], args.join(" "));
+				assert.ok(!isOn(pi.tools()));
+				await pi.cmd("status", ctx);
+				assert.match(notes.at(-1)!.text, /started with a prompt of its own/);
+				await pi.emit("session_shutdown", ctx, { reason: "quit" });
+			} finally {
+				process.argv = argv;
+			}
+		}
+	});
+	t.cleanup();
+});
+
+test("extension: a failed auto-activation releases the claim it took, and keeps one it already had", async () => {
+	const t = tempRepo();
+	await withEnv(t, undefined, async () => {
+		const dir = new Registry(t.repo).dir;
+		mkdirSync(dir, { recursive: true });
+		const latest = join(t.home, "latest.jsonl");
+		writeFileSync(latest, "{}\n");
+		const store = new ChatStore(dir);
+		store.ensure(latest);
+		store.close();
+		const other = () => new Registry(t.repo, t.home, { pid: 1 }).ownerElsewhere();
+		const pi = fakePi();
+		orchestratorExtension(pi.api as never, { gh: new FakeGh() });
+		const { ctx, notes } = makeCtx({ cwd: t.repo, switchSession: async () => ({ cancelled: true }) });
+		await pi.emit("session_start", ctx, { reason: "startup" });
+		await tick();
+		await pi.cmd("auto", ctx);
+		assert.ok(!isOn(pi.tools()));
+		assert.equal(notes.at(-1)!.level, "info");
+		assert.match(notes.at(-1)!.text, /switch was cancelled; this pi stays plain/);
+		assert.equal(other(), undefined, "no claim left behind: another pi can take the repo");
+
+		// this pi owned the repo before (e.g. workers of its own): the claim stays
+		new Registry(t.repo).claim();
+		await pi.cmd("auto", ctx);
+		assert.equal(other(), process.pid, "a claim held before the attempt is kept");
+		await pi.emit("session_shutdown", ctx, { reason: "quit" });
+	});
+	t.cleanup();
+});
+
+test("extension: /orchestrator auto with the mode already on records nothing", async () => {
+	const t = tempRepo();
+	await withEnv(t, undefined, async () => {
+		const pi = fakePi();
+		orchestratorExtension(pi.api as never, { gh: new FakeGh() });
+		const { ctx } = makeCtx({ cwd: t.repo, branch: [{ type: "custom", customType: "orchestrator-mode", data: { active: true } }] });
+		await pi.emit("session_start", ctx, { reason: "startup" });
+		assert.ok(isOn(pi.tools()));
+		await pi.cmd("auto", ctx);
+		assert.deepEqual(pi.entries, []);
+		await pi.emit("session_shutdown", ctx, { reason: "quit" });
+	});
+	t.cleanup();
+});
+
+test("extension: status says so when the chat's own mode could not come back on", async () => {
+	const t = tempRepo();
+	await withEnv(t, undefined, async () => {
+		const dir = new Registry(t.repo).dir;
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "registry.json"), JSON.stringify({ version: 1, counter: 0, owner: { pid: process.ppid }, settings: {}, sessions: [] }));
+		const pi = fakePi();
+		orchestratorExtension(pi.api as never, { gh: new FakeGh() });
+		const { ctx, notes } = makeCtx({ cwd: t.repo, branch: [{ type: "custom", customType: "orchestrator-mode", data: { active: true } }] });
+		await pi.emit("session_start", ctx, { reason: "reload" });
+		assert.ok(!isOn(pi.tools()));
+		await pi.cmd("status", ctx);
+		assert.match(notes.at(-1)!.text, /default mode on · the mode recorded in this chat could not come back on: another pi process/);
+		assert.doesNotMatch(notes.at(-1)!.text, /turned off in this chat/);
+		await pi.emit("session_shutdown", ctx, { reason: "quit" });
+	});
+	t.cleanup();
+});
+
+test("extension: PI_ORCHESTRATOR=0 does not read the stored default (no warning about a corrupt one)", async () => {
+	const t = tempRepo();
+	await withEnv(t, "0", async () => {
+		mkdirSync(t.home, { recursive: true });
+		writeFileSync(configFile(t.home), "{not json");
+		const pi = fakePi();
+		orchestratorExtension(pi.api as never, { gh: new FakeGh() });
+		const { ctx, notes } = makeCtx({ cwd: t.repo });
+		await pi.emit("session_start", ctx, { reason: "startup" });
+		await tick();
+		assert.equal(notes.length, 0);
+		assert.deepEqual(pi.sent, []);
 		await pi.emit("session_shutdown", ctx, { reason: "quit" });
 	});
 	t.cleanup();

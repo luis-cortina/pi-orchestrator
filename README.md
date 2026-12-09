@@ -65,6 +65,8 @@ It does not turn on:
 - when another pi process runs the orchestrator for the repository (one quiet notice; this pi stays plain);
 - when pi opened a specific session (`-c`, `-r`, `--session`, `--fork`) that is not an orchestrator chat,
   or a session that is not saved (`--no-session`);
+- when pi started with a prompt of its own (`pi "<prompt>"`, `pi @file`): decided from pi's command line
+  before anything runs, so the prompt always goes to a plain pi;
 - in a chat where you turned it off with `/orchestrator off` (that holds across `/reload` and `pi -c`);
 - on `/reload`, `/new`, `/resume` or `/fork`: only a pi start applies the default (an orchestrator chat
   that had the mode on gets it back by itself, as before).
@@ -75,7 +77,7 @@ Off switches:
 |---|---|
 | `/orchestrator off` | this chat only (recorded in the session) |
 | `/orchestrator default off` / `on` | every pi from now on; stored in `~/.pi/agent/orchestrator/config.json` (`{"defaultMode": false}`), not in pi's settings |
-| `PI_ORCHESTRATOR=0` (or `off`) | this one pi process (`PI_ORCHESTRATOR=1` / `on` opts one pi in, also non-interactively and when the default is off; the smoke test uses it) |
+| `PI_ORCHESTRATOR=0` (or `off`) | this one pi process; the stored default is not read (`PI_ORCHESTRATOR=1` / `on` opts one pi in, also non-interactively and when the default is off; the smoke test uses it) |
 
 The default of the default is on. With the mode off, pi is a plain pi: the orchestrator tools stay
 inactive, nothing is added to the prompt, no widgets show and nothing polls GitHub.

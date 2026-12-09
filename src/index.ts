@@ -5,7 +5,16 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { ChatStore } from "./core/chats.ts";
-import { configFile, deferCommand, envOverride, explicitSessionArg, readDefaultMode, startupDecision, writeDefaultMode } from "./core/default-mode.ts";
+import {
+	configFile,
+	deferCommand,
+	envOverride,
+	explicitSessionArg,
+	readDefaultMode,
+	startupDecision,
+	startupPromptArg,
+	writeDefaultMode,
+} from "./core/default-mode.ts";
 import { DurableSessionHost } from "./core/durable-host.ts";
 import { OrchestratorFacade } from "./core/facade.ts";
 import { SdkSessionHost } from "./core/host.ts";
@@ -270,6 +279,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		}
 		// /orchestrator switched here to continue this chat: the mode comes on even if it was left off. The
 		// flag is consumed on every start of the chat, so it never fires later (after an /orchestrator off)
+		let restoreFailed: string | undefined;
 		const switchedOn = orchChat.takeActivation(ctx) && !mode.active && !!m;
 		if (switchedOn) mode.active = true;
 		if (mode.active && m) {
@@ -282,26 +292,32 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 			} catch (err) {
 				if (mode.savedTools) pi.setActiveTools(mode.savedTools);
 				mode = { active: false };
+				restoreFailed = (err as Error).message;
 				if (ctx.hasUI) ctx.ui.notify((err as Error).message, "warning");
 			}
 		}
 
 		// orchestrator as pi's default mode: a fresh pi start turns it on (in the background, as a command)
 		if (mode.active) defaultWhy = "on in this chat";
+		else if (restoreFailed) defaultWhy = `the mode recorded in this chat could not come back on: ${restoreFailed}`;
 		else
 			try {
 				const file = ctx.sessionManager.getSessionFile();
+				const env = envOverride();
 				const decision = startupDecision({
 					reason: (event as { reason?: string }).reason,
 					uiMode: (ctx as { mode?: string }).mode,
-					env: envOverride(),
-					defaultOn: readDefaultMode(),
+					env,
+					// PI_ORCHESTRATOR decides for this process: the stored default is not even read
+					defaultOn: env ? env === "on" : readDefaultMode(),
 					unavailable: m ? undefined : unavailable,
 					hasModeEntry,
 					sessionFile: file,
 					explicitSession: explicitSessionArg() || (ctx.sessionManager.getEntries?.() ?? []).some((e: { type: string }) => e.type === "message"),
 					isChat: !!(file && chatStore?.bySession(file)),
 					otherOwner: m?.registry.ownerElsewhere(),
+					// only a TUI start reaches the check, so the parser is loaded only there
+					startupPrompt: env !== "off" && (event as { reason?: string }).reason === "startup" && (await startupPromptArg()),
 				});
 				defaultWhy = decision.why;
 				if (decision.notice && ctx.hasUI) ctx.ui.notify(decision.notice, "info");
@@ -444,7 +460,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 						break;
 					case "auto":
 						// the default at pi start: like `on`, but a failure leaves a plain pi with a quiet notice
-						if (m.active) break;
+						if (m.active) return; // already on (restored): nothing to record
 						// the session was used as a plain pi meanwhile (e.g. `pi "<prompt>"`): leave it alone
 						if ((ctx.sessionManager.getEntries?.() ?? []).some((e: { type: string }) => e.type === "message")) {
 							const file = ctx.sessionManager.getSessionFile();
@@ -453,9 +469,12 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 								return;
 							}
 						}
+						const ownedBefore = m.registry.isOwner();
 						try {
 							if (!(await toLatest())) say(activate(ctx));
 						} catch (err) {
+							// do not keep a claim this failed attempt took: other pi processes would stay plain too
+							if (!ownedBefore && !m.active && !m.hasRunningWorkers()) m.registry.release();
 							defaultWhy = `not turned on by the default: ${(err as Error).message}`;
 							say(`orchestrator: ${(err as Error).message}; this pi stays plain`);
 							return;

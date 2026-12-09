@@ -6,7 +6,8 @@
  * process: 0/off/false starts a plain pi, 1/on/true opts in (also in non-interactive modes: tests).
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { orchestratorHome } from "./registry.ts";
 
 interface GlobalConfig {
@@ -50,8 +51,54 @@ export function envOverride(value = process.env.PI_ORCHESTRATOR): "on" | "off" |
 
 /** Did pi's command line open a specific session (continue, resume, session file, fork)? */
 export function explicitSessionArg(argv: readonly string[] = process.argv): boolean {
-	return argv.some((a) => ["-c", "--continue", "-r", "--resume", "--session", "--fork"].includes(a));
+	return argv.some((a) => ["-c", "--continue", "-r", "--resume", "--session", "--fork"].includes(a) || /^--(session|fork)=/.test(a));
 }
+
+type ParseArgs = (args: string[]) => { messages?: string[]; fileArgs?: string[] };
+let parser: Promise<ParseArgs | undefined> | undefined;
+
+/** pi's own command-line parser (not in the package's exports: loaded by file). */
+function piParseArgs(): Promise<ParseArgs | undefined> {
+	parser ??= (async () => {
+		try {
+			const index = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
+			const mod = (await import(pathToFileURL(join(dirname(index), "cli", "args.js")).href)) as { parseArgs?: ParseArgs };
+			return typeof mod.parseArgs === "function" ? mod.parseArgs : undefined;
+		} catch {
+			return undefined;
+		}
+	})();
+	return parser;
+}
+
+/**
+ * Did pi start with a prompt of its own (`pi "<message>"`, `pi @file`)? pi submits it after
+ * session_start, so the default must not run at all then. Without pi's parser, any argument that is
+ * not a flag (or a known flag's value) counts as a prompt (the cautious answer: stay plain).
+ */
+export async function startupPromptArg(argv: readonly string[] = process.argv.slice(2), parse?: ParseArgs | null): Promise<boolean> {
+	const p = parse === null ? undefined : (parse ?? (await piParseArgs()));
+	if (p) {
+		try {
+			const r = p([...argv]);
+			return (r.messages?.length ?? 0) > 0 || (r.fileArgs?.length ?? 0) > 0;
+		} catch {}
+	}
+	for (let i = 0; i < argv.length; i++) {
+		const a = argv[i];
+		if (a === "--") return i + 1 < argv.length;
+		if (VALUE_FLAGS.has(a)) i++;
+		else if (!a.startsWith("-")) return true;
+	}
+	return false;
+}
+
+/** pi 1.8 flags that take a value (for the fallback parse). */
+const VALUE_FLAGS = new Set(
+	"--provider --model --api-key --system-prompt --append-system-prompt --name -n --session --session-id --fork --session-dir --models --tools -t --exclude-tools -xt --thinking --export --extension -e --skill --prompt-template --theme --mode --use-theme --tui-mode".split(
+		" ",
+	),
+);
 
 export interface StartupFacts {
 	/** session_start's reason ("startup", "reload", "new", "resume", "fork"). */
@@ -71,6 +118,8 @@ export interface StartupFacts {
 	isChat: boolean;
 	/** Pid of another live pi process that owns the repo's orchestrator. */
 	otherOwner: number | undefined;
+	/** pi started with a prompt (positional message or @file), submitted right after session start. */
+	startupPrompt?: boolean;
 }
 
 export interface StartupDecision {
@@ -91,6 +140,7 @@ export function startupDecision(f: StartupFacts): StartupDecision {
 	if (f.uiMode !== "tui" && f.env !== "on") return no(`pi runs non-interactively (${f.uiMode ?? "unknown mode"}); PI_ORCHESTRATOR=1 opts in`);
 	if (!f.sessionFile) return no("this pi session is not saved (--no-session)");
 	if (f.explicitSession && !f.isChat) return no("pi opened a specific session that is not an orchestrator chat");
+	if (f.startupPrompt) return no("pi started with a prompt of its own (pi \"<prompt>\" or @file)");
 	if (f.otherOwner !== undefined) {
 		const why = `another pi process (pid ${f.otherOwner}) runs the orchestrator for this repository`;
 		return no(why, `orchestrator: ${why}; this pi stays plain`);
