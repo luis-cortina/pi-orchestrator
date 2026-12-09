@@ -208,6 +208,11 @@ export class Registry {
 		return this.readDisk()?.owner?.pid === this.pid;
 	}
 
+	/** Pid of another live pi process that owns the repo's orchestrator (read-only check). */
+	ownerElsewhere(): number | undefined {
+		return this.otherOwner();
+	}
+
 	release(): void {
 		const disk = this.readDisk();
 		if (disk?.owner?.pid === this.pid) this.write(disk, undefined);
