@@ -1,8 +1,10 @@
 // Fake `gh` for the smoke test: canned JSON, no network, never touches GitHub.
 //
 // State lives in the JSON file $FAKE_GH_STATE, which the smoke test flips:
-//   { "ci": "pending" | "failing" | "passing", "mergeable": "MERGEABLE" | "CONFLICTING" | "UNKNOWN", "pr": {...} | null }
-// `gh pr create` records the PR there. Every call is appended to $FAKE_GH_LOG.
+//   { "ci": "pending" | "failing" | "passing", "mergeable": "MERGEABLE" | "CONFLICTING" | "UNKNOWN", "pr": {...} | null,
+//     "threads": [GraphQL reviewThread nodes], "reviews": [GraphQL latestReviews nodes] }
+// `gh pr create` records the PR there, `gh pr merge` marks it merged (only at the matching head).
+// Every call is appended to $FAKE_GH_LOG.
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 
@@ -85,6 +87,19 @@ else if (a0 === "pr" && a1 === "create") {
 	if (a1 === "list") out(args.includes("--json") ? prs : prs.map((p) => `#${p.number}\t${p.title}\t${p.headRefName}\tOPEN`).join("\n"));
 	else if (!prs.length) fail("no pull requests found for branch");
 	else out(args.includes("--json") ? prs[0] : `${prs[0].title} #${prs[0].number}\n${prs[0].url}`);
+} else if (a0 === "pr" && a1 === "merge") {
+	const s = load();
+	if (!s.pr || (s.pr.state ?? "OPEN") !== "OPEN") fail("no open pull request to merge");
+	const head = git("rev-parse", `refs/remotes/origin/${s.pr.head}`);
+	const want = flag("--match-head-commit");
+	if (want && want !== head) fail("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)");
+	s.pr.state = "MERGED";
+	s.merged = { sha: head, method: ["--squash", "--merge", "--rebase"].find((m) => args.includes(m)) ?? "--merge" };
+	save(s);
+	out(`✓ Merged pull request #${s.pr.number}`);
+} else if (a0 === "api" && a1 === "graphql") {
+	const s = load();
+	out({ data: { repository: { pullRequest: { latestReviews: { nodes: s.reviews ?? [] }, reviewThreads: { nodes: s.threads ?? [] } } } } });
 } else if (a0 === "run" && a1 === "view") {
 	const lines = [];
 	for (let i = 1; i <= 25; i++) lines.push(`unit-tests\tRun npm test\t2026-12-04T00:00:${String(i).padStart(2, "0")}Z log line ${i}`);

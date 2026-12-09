@@ -8,7 +8,7 @@ import { ChatStore } from "./core/chats.ts";
 import { DurableSessionHost } from "./core/durable-host.ts";
 import { OrchestratorFacade } from "./core/facade.ts";
 import { SdkSessionHost } from "./core/host.ts";
-import { CliGhClient, type GhClient } from "./core/gh.ts";
+import { CliGhClient, type GhClient, type MergeMethod } from "./core/gh.ts";
 import { Inbox, type InboxEntry } from "./core/inbox.ts";
 import { Manager } from "./core/manager.ts";
 import { POLL_MS, PrObserver } from "./core/pr-observer.ts";
@@ -225,6 +225,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 				durableHost: durable,
 				notice,
 				inbox,
+				gh,
 				workerTools: (id) => workerTools(mgr, id),
 				defaultModel: () => (ctxRef?.model ? `${ctxRef.model.provider}/${ctxRef.model.id}` : undefined),
 				// publish by default when origin is GitHub and gh is authenticated (decided once per session)
@@ -332,9 +333,9 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 	});
 
 	pi.registerCommand("orchestrator", {
-		description: "Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover",
+		description: "Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover | merge <id>",
 		getArgumentCompletions: (prefix) => {
-			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup", "config", "rollover"];
+			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup", "config", "rollover", "merge"];
 			const items = subs.filter((s) => s.startsWith(prefix.trim())).map((s) => ({ value: s, label: s }));
 			return items.length ? items : null;
 		},
@@ -418,6 +419,12 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 						say(`${r.id} is now "${r.name}"`);
 						break;
 					}
+					case "merge": {
+						const [id, method = "squash"] = rest;
+						if (!id || !["squash", "merge", "rebase"].includes(method)) throw new Error("usage: /orchestrator merge <id> [squash|merge|rebase]");
+						say((await m.merge(id, method as MergeMethod)).text);
+						break;
+					}
 					case "cleanup": {
 						const dryRun = rest.includes("--dry-run") || rest.includes("dry-run");
 						const r = await m.cleanup(dryRun);
@@ -431,9 +438,11 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					case "config": {
 						const [key, value] = rest;
 						const st = m.registry.settings;
-						const usage = "usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent>]";
+						const usage = "usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | autoMerge on|off]";
 						if (!key) {
-							say(`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%`);
+							say(
+								`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%\nautoMerge ${st.autoMerge ? "on" : "off"}`,
+							);
 							break;
 						}
 						if (key === "autoRestore") {
@@ -445,6 +454,10 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 							if (value !== "durable" && value !== "classic") throw new Error(usage);
 							m.setRuntime(value as WorkerRuntime);
 							say(`runtime ${value} for new workers (existing workers keep theirs)`);
+						} else if (key === "autoMerge") {
+							if (value !== "on" && value !== "off") throw new Error(usage);
+							m.setAutoMerge(value === "on");
+							say(`autoMerge ${value}${value === "on" ? ": PRs whose merge gate turns ready are merged (squash) automatically" : ""}`);
 						} else if (key === "rolloverAt") {
 							const n = Number(String(value ?? "").replace(/%$/, ""));
 							m.setRolloverAt(n);

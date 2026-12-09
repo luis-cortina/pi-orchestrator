@@ -6,7 +6,9 @@ import { existsSync } from "node:fs";
 import type { InterruptedState, Orchestrator, OrchestratorChange, QueuedMessage, ReportKind, SessionRecord, TranscriptItem, WorkerRuntime } from "../types.ts";
 import type { SessionHost, StartOptions, WorkerEvent, WorkerHandle } from "./host.ts";
 import type { Inbox, InboxEntry } from "./inbox.ts";
-import type { PrObserverTarget } from "./pr-observer.ts";
+import { type GhClient, type MergeMethod, pickPr, toPrInfo } from "./gh.ts";
+import { computeGate } from "./merge-gate.ts";
+import { type PrObserverTarget, prIdentity } from "./pr-observer.ts";
 import { continuationMessage, interruptionCause, OWN_SWITCH, workerPrompt } from "./prompts.ts";
 import { type Registry, ROLLOVER_MAX, ROLLOVER_MIN, ROLLOVER_WARN_POINTS, validateName } from "./registry.ts";
 import { Transcript, truncate } from "./transcript.ts";
@@ -55,6 +57,23 @@ export interface ManagerDeps {
 	};
 	/** A notice for the human (e.g. the durable runtime is unavailable and a worker falls back). */
 	notice?: (text: string, level: "info" | "warning" | "error") => void;
+	/** GitHub access for merging (orch_merge, autoMerge); absent = merging is unavailable. */
+	gh?: GhClient;
+}
+
+/** Outcome of a merge (orch_merge or autoMerge). */
+export interface MergeOutcome {
+	id: string;
+	number: number;
+	url: string;
+	head: string;
+	method: MergeMethod;
+	worktreeRemoved: boolean;
+	branchDeleted: boolean;
+	/** Why the worktree or branch was kept, if it was. */
+	kept?: string;
+	/** One line for the orchestrator. */
+	text: string;
 }
 
 /** Outcome of one automatic restore pass. */
@@ -619,11 +638,106 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	}
 
 	updatePr(id: string, patch: Pick<SessionRecord, "pr" | "prFeedback">): void {
-		if (this.get(id)) this.d.registry.update(id, patch);
+		// a poll that read the PR before a merge terminated the worker must not write it back as open
+		const r = this.get(id);
+		if (r && !r.terminated) this.d.registry.update(id, patch);
 	}
 
 	remoteBranchSha(branch: string): Promise<string | undefined> {
 		return wt.remoteBranchSha(this.d.registry.repoRoot, branch);
+	}
+
+	// ---- merge gate and merge -------------------------------------------------------------------
+
+	/** Change the autoMerge setting (persisted with the registry). */
+	setAutoMerge(on: boolean): void {
+		this.ensureOwner();
+		this.d.registry.setSettings({ autoMerge: on });
+	}
+
+	/**
+	 * orch_merge: re-read the worker's PR and its reviews, recompute the gate for the current head, and
+	 * merge it pinned to that head (`gh pr merge --match-head-commit`). Refuses (throws, with the gate's
+	 * reasons) when the gate is not ready. Then the worker is done and cleaned up (see finishMerge).
+	 */
+	async merge(id: string, method: MergeMethod = "squash"): Promise<MergeOutcome> {
+		const r = this.mustGet(id);
+		const gh = this.d.gh;
+		if (!gh) throw new Error("merging needs the GitHub CLI (gh), which is not available here");
+		if (r.terminated) throw new Error(`${id} is terminated`);
+		if (!r.pr) throw new Error(`${id} has no pull request`);
+		this.ensureOwner();
+		const reg = this.d.registry;
+		const gpr = pickPr(await gh.prsForBranch(reg.repoRoot, r.branch));
+		if (!gpr || gpr.url !== r.pr.url) throw new Error(`${id}: pull request ${r.pr.url} was not found for branch ${r.branch}`);
+		const now = Date.now();
+		const pr = toPrInfo(gpr, undefined, now);
+		pr.behindBase = pr.behindBase || r.pr.behindBase;
+		if (r.pr.autoReview) pr.autoReview = r.pr.autoReview;
+		const feedback = pr.state === "open" ? await gh.reviewFeedback(reg.repoRoot, gpr) : undefined;
+		pr.gate = computeGate(pr, gpr, feedback, now);
+		reg.update(id, { pr });
+		if (!pr.gate.ready) throw new Error(`${prIdentity(pr)} is not ready to merge at ${pr.headSha.slice(0, 7)}: ${pr.gate.reasons.join("; ")}`);
+		return this.finishMerge(id, pr.gate.head, method);
+	}
+
+	/**
+	 * PrObserverTarget.autoMerge, after each observation: with autoMerge on, merge a PR whose gate (just
+	 * computed by the observer) is ready for its current head. One attempt per head; a worker in the
+	 * middle of a turn is left to finish first. Failures are reported to the orchestrator, never thrown.
+	 */
+	async autoMerge(id: string): Promise<void> {
+		const r = this.get(id);
+		const pr = r?.pr;
+		const g = pr?.gate;
+		if (!r || r.terminated || !this.d.gh || !this.d.registry.settings.autoMerge) return;
+		if (!pr || pr.state !== "open" || !g?.ready || g.head !== pr.headSha) return;
+		if (r.prFeedback?.url !== pr.url || r.prFeedback.autoMergeSha === g.head) return;
+		if (r.activity === "active" || r.activity === "starting") return; // let it finish its turn first
+		this.d.registry.update(id, { prFeedback: { ...r.prFeedback, autoMergeSha: g.head } });
+		try {
+			const out = await this.finishMerge(id, g.head, "squash");
+			this.d.inbox.add({ kind: "pr", from: id, name: r.name, text: `autoMerge: ${out.text}`, trigger: true });
+		} catch (err) {
+			const text = `autoMerge of ${prIdentity(pr, r.branch)} at ${g.head.slice(0, 7)} failed: ${(err as Error).message.split("\n")[0]}. Merge it with orch_merge once the problem is fixed.`;
+			this.d.inbox.add({ kind: "stuck", from: id, name: r.name, text, trigger: true });
+		}
+	}
+
+	/**
+	 * Merge the PR pinned to `head`, then: the worker's PR is recorded merged, a done report is filed, the
+	 * worker is stopped and terminated, its worktree removed when clean (as orch_cleanup does) and its
+	 * local branch deleted when it points at the merged head (nothing unmerged on it).
+	 */
+	private async finishMerge(id: string, head: string, method: MergeMethod): Promise<MergeOutcome> {
+		const r = this.mustGet(id);
+		const pr = r.pr!;
+		const reg = this.d.registry;
+		await this.d.gh!.mergePr(reg.repoRoot, pr.number, head, method);
+		const ident = prIdentity(pr, r.branch);
+		const at = Date.now();
+		reg.update(id, {
+			pr: { ...pr, state: "merged", observedAt: at },
+			prFeedback: { ...(r.prFeedback ?? { url: pr.url }), notifiedState: "merged" },
+			lastReport: { kind: "done", note: truncate(`${ident} merged at ${head.slice(0, 7)} (${method})`, REPORT_NOTE_MAX), at },
+		});
+		const killed = await this.kill(id);
+		let branchDeleted = false;
+		let kept = killed.worktreePreserved ? `worktree kept: ${killed.reason}` : undefined;
+		if (!killed.worktreePreserved) {
+			const local = await wt.git(reg.repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${r.branch}^{commit}`]).catch(() => "");
+			if (local.trim() === head) {
+				await wt.deleteBranch(reg.repoRoot, r.branch).then(
+					() => (branchDeleted = true),
+					(e: Error) => (kept = `branch kept: ${e.message.split("\n")[0]}`),
+				);
+			} else if (local.trim()) kept = `branch ${r.branch} kept: it has commits that were not merged`;
+		}
+		const cleanup = killed.worktreePreserved
+			? `worktree kept (${killed.reason})`
+			: `worktree removed${branchDeleted ? `, branch ${r.branch} deleted` : kept ? `; ${kept}` : ""}`;
+		const text = `${ident} merged (${method}) at ${head.slice(0, 7)}: ${pr.url}. ${id} is done and terminated; ${cleanup}.`;
+		return { id, number: pr.number, url: pr.url, head, method, worktreeRemoved: !killed.worktreePreserved, branchDeleted, kept, text };
 	}
 
 	// ---- internals ----------------------------------------------------------------------------

@@ -71,6 +71,8 @@ export interface OrchestratorSettings {
 	runtime: WorkerRuntime;
 	/** Context use (percent of the model's window) at which a chat rolls over to a handoff note (default 70). */
 	rolloverAt: number;
+	/** Merge a worker's PR automatically when its merge gate turns ready (default false). */
+	autoMerge?: boolean;
 }
 
 export const DEFAULT_SETTINGS: OrchestratorSettings = { autoRestore: true, runtime: "durable", rolloverAt: 70 };

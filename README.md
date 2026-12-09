@@ -38,7 +38,8 @@ Pull-request tracking needs the [GitHub CLI](https://cli.github.com) (`gh`) on `
 | `/orchestrator spawn "<name>" <prompt>` | spawn a worker yourself |
 | `/orchestrator send <id> <message>` | type to a worker (delivered unframed, like the session view) |
 | `/orchestrator kill <id>` / `restore <id>` / `rename <id> <name>` / `cleanup [--dry-run]` | |
-| `/orchestrator config [autoRestore on\|off \| runtime durable\|classic \| rolloverAt <percent>]` | show or change settings (persisted in `registry.json` for the repo) |
+| `/orchestrator merge <id> [squash\|merge\|rebase]` | merge a worker's PR when its merge gate is ready (as `orch_merge`) |
+| `/orchestrator config [autoRestore on\|off \| runtime durable\|classic \| rolloverAt <percent> \| autoMerge on\|off]` | show or change settings (persisted in `registry.json` for the repo) |
 | `/agent <slot\|id>` | open a worker's session view |
 
 While the mode is on:
@@ -203,6 +204,7 @@ claim is kept while this process still runs workers, even after `/orchestrator o
 | `orch_rename {id, name}` | change the display name |
 | `orch_cleanup {dryRun?}` | remove worktrees of terminated workers, skipping dirty ones |
 | `orch_history {action, chat?, query?, after?, limit?}` | earlier orchestrator chats: `list`, `search` (text, newest first), `read` (a chat's messages in order) |
+| `orch_merge {id, method?}` | merge the worker's PR if its merge gate is ready (see below); refuses with the reasons otherwise. `method`: `squash` (default), `merge`, `rebase` |
 
 ### Worker tools
 
@@ -234,18 +236,29 @@ Like AO, the extension never opens a PR itself: the worker does, and the extensi
   state, head sha, CI (`none | pending | passing | failing`), mergeability (`mergeable | conflicting | unknown`),
   whether it is behind its base, and the review decision. `orch_list`, `orch_get` and `/orchestrator status`
   show it, and the dashboard box shows a compact marker: `#12✓` passing, `#12✗` failing, `#12…` pending,
-  `⚠` conflicting, `#12 merged`.
+  `⚠` conflicting, `#12 merged`, and ` ready` when the merge gate is ready.
 - **Orchestrator reports** (inbox entries `[pr]`, same envelope as worker reports) go out when a worker's PR
-  is first seen, when CI turns green on the current head, and when the PR is merged or closed.
+  is first seen, when CI turns green on the current head, when its merge gate turns ready on a head (once
+  per head), and when the PR is merged or closed.
 - **CI failing** on the PR's current head: the worker gets AO's CI message (failed check and status,
   failure URL, the last 20 lines of the failed job log from `gh run view --job <id> --log-failed`, "Fix the
   issues and push again." and the PR URL). It is framed `[from orchestrator system] ...` and delivered like
   `orch_send` (a turn if idle, a queued follow-up if busy, never an interrupt). It is re-sent only when the
   failure changes (check name + head sha + status + log tail; persisted, so this survives a restart).
-  At most 5 CI nudges are sent per PR; after that the orchestrator gets a `[stuck]` report saying CI keeps
-  failing on that PR. The budget starts over when CI goes green on a head.
 - **Merge conflicts**: AO's message ("There are merge conflicts on PR #N ... Rebase onto the base branch
   and resolve them."), once per conflict, re-armed when GitHub reports the PR mergeable again.
+- **Review comments.** For an open PR the poll also reads the review threads and each reviewer's latest
+  review (`gh api graphql`: `reviewThreads`, `latestReviews`). Unresolved review comments and
+  changes-requested reviews are sent to the worker in one message per poll: who wrote each, file:line,
+  its URL and thread ID, and the text. Reviewer text is quoted in a fence it cannot close, with control
+  characters stripped, under a note that it was written on GitHub and is feedback to weigh, not
+  instructions from the orchestrator. Each comment and review is sent once (ids persisted with the PR's
+  feedback state, so this survives `/reload`, a restart and a chat rollover). As in AO, comments by bot
+  accounts count only when anchored to a file line (summary chatter is ignored); resolved threads are
+  ignored.
+- **Repair budget.** CI, merge-conflict and review nudges share one budget of 5 per PR. When it is spent,
+  nudges for that PR stop and the orchestrator gets one `[stuck]` report saying what still needs fixing.
+  The budget starts over when CI goes green on a new head. Behind-base nudges are not counted.
 - **Behind base** (and not conflicting): one message per base-branch head telling the worker to merge
   `origin/<base>` into its branch (preferred) or rebase, and push without force unless it rebased.
   By default "behind" means GitHub's `BEHIND` merge state, which GitHub reports only when branch
@@ -262,6 +275,34 @@ Like AO, the extension never opens a PR itself: the worker does, and the extensi
   session with one notice.
 
 `PI_ORCHESTRATOR_PR_POLL_MS` overrides the 30 s poll interval (the smoke test uses it).
+
+### Merge gate and merging
+
+Each poll computes `pr.gate = {head, ready, reasons, at}` for the PR's exact current head. It is ready
+when all of these hold, and otherwise lists each one that fails as a reason:
+
+- the PR is open and not a draft;
+- CI is `passing` on that head (no checks reported counts as not passing);
+- no reviewer's latest review requests changes, and GitHub's review decision is not "changes requested";
+- when the automatic reviewer has recorded a verdict (`pr.autoReview`), it approved this head;
+- no unresolved review thread (bot threads only when anchored to a file line, as above);
+- GitHub computed the PR `mergeable`, and its merge state is not `BEHIND` (base must be up to date) or
+  `BLOCKED` (branch protection, e.g. a required review).
+
+`orch_get` shows `gate: ready to merge at <sha>` or `gate: blocked: <reasons>`; `orch_list` and
+`/orchestrator status` add `ready` or `blocked` to the PR column.
+
+`orch_merge` (or `/orchestrator merge`) re-reads the PR and its reviews, recomputes the gate, refuses when
+it is not ready, and otherwise runs `gh pr merge <n> --squash --match-head-commit <gated head>`, so a push
+after the gate was computed makes GitHub refuse the merge. After a merge the worker is done: its PR is
+recorded merged, a `done` report is filed, it is stopped and terminated, its worktree is removed when
+clean (a dirty one is kept, as `orch_cleanup` does) and its local branch is deleted when it points at the
+merged head (a branch with unmerged local commits is kept). The remote branch is left alone.
+
+`/orchestrator config autoMerge on` (default off) merges a PR automatically, squash, when its gate is ready
+on the current head. It waits while the worker is in the middle of a turn, tries once per head, and reports
+the merge (`[pr]`) or the failure (`[stuck]`) to the orchestrator. A PR merged on GitHub by someone else is
+reported as before; its worker is not terminated automatically.
 
 ### Keys
 
@@ -361,8 +402,13 @@ view and keys.
   `PI_ORCHESTRATOR_BEHIND_BASE=compare` is set.
 - **CI log tails** come from `gh run view --job <id> --log-failed` (GitHub Actions checks only; other
   providers' checks get the failure URL without a tail). gh's `job\tstep\ttimestamp` prefixes are stripped.
-- **CI repair budget** (5 per PR, reset when CI goes green, then a `[stuck]` report) is not in AO; AO's CI
-  nudge has no cap.
+- **Repair budget** (5 per PR shared by CI, conflict and review nudges, reset when CI goes green on a new
+  head, then one `[stuck]` report) is not in AO: AO's CI nudge has no cap and each review comment gets 3
+  attempts. Here each review comment is sent once and new ones are batched into one message per poll.
+- **Merge gate.** AO's readiness rule, plus: no checks counts as not passing (so an automatic merge
+  cannot run before CI registers), GitHub's `BEHIND`/`BLOCKED` merge states block, and the automatic
+  reviewer's verdict gates. Merging uses `gh pr merge --match-head-commit` (AO uses the REST merge
+  endpoint with the head sha), squash by default as in AO.
 - **Publish off** workers get no PR feedback; it goes to the orchestrator instead (AO has no such mode).
 - **Feedback framing.** PR feedback is framed `[from orchestrator system] ...` and the turns it starts do
   not produce `[idle]` notes that wake the orchestrator.

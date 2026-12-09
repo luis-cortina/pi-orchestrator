@@ -108,10 +108,14 @@ test("extension: /orchestrator config shows and changes autoRestore, runtime and
 			await cmd.handler(args, ctx);
 			return said.at(-1)!;
 		};
-		assert.equal(await run("config"), "autoRestore on\nruntime durable (new workers)\nrolloverAt 70%");
+		assert.equal(await run("config"), "autoRestore on\nruntime durable (new workers)\nrolloverAt 70%\nautoMerge off");
 		assert.equal(await run("config runtime classic"), "runtime classic for new workers (existing workers keep theirs)");
 		assert.equal(await run("config rolloverAt 60%"), "rolloverAt 60%");
-		assert.equal(await run("config"), "autoRestore on\nruntime classic (new workers)\nrolloverAt 60%");
+		assert.equal(await run("config"), "autoRestore on\nruntime classic (new workers)\nrolloverAt 60%\nautoMerge off");
+		assert.match(await run("config autoMerge on"), /^autoMerge on: PRs whose merge gate turns ready are merged/);
+		assert.match(await run("config"), /\nautoMerge on$/);
+		assert.match(await run("config autoMerge maybe"), /usage: \/orchestrator config .*autoMerge on\|off/);
+		assert.equal(await run("config autoMerge off"), "autoMerge off");
 		assert.match(await run("config runtime fast"), /usage: \/orchestrator config/);
 		assert.match(await run("config rolloverAt 99"), /rolloverAt must be/);
 		assert.match(await run("config"), /rolloverAt 60%/, "a rejected value changes nothing");

@@ -1,4 +1,4 @@
-import type { FailedCheck, GhCheck, GhClient, GhPr } from "../../src/core/gh.ts";
+import type { FailedCheck, GhCheck, GhClient, GhPr, GhReviewThread, MergeMethod, ReviewFeedback } from "../../src/core/gh.ts";
 import { GhError } from "../../src/core/gh.ts";
 import type { PrObserver } from "../../src/core/pr-observer.ts";
 
@@ -15,6 +15,14 @@ export class FakeGh implements GhClient {
 	onLog: (() => void | Promise<void>) | undefined;
 	/** Thrown by failedLogTail only. */
 	logError: GhError | undefined;
+	/** Review threads and latest reviews per PR number. */
+	reviews: Record<number, ReviewFeedback> = {};
+	/** Thrown by reviewFeedback only. */
+	reviewError: GhError | undefined;
+	/** Merges performed: [number, head, method]; a successful merge marks the PR merged in `prs`. */
+	merges: Array<[number, string, MergeMethod]> = [];
+	/** Thrown by mergePr (e.g. the head moved). */
+	mergeError: GhError | undefined;
 
 	async check(): Promise<void> {
 		this.calls.push("check");
@@ -36,6 +44,24 @@ export class FakeGh implements GhClient {
 		this.calls.push(`behind ${base}..${head}`);
 		if (this.error) throw this.error;
 		return this.behind[`${base}..${head}`] ?? 0;
+	}
+	async reviewFeedback(_cwd: string, pr: { number: number; url: string }): Promise<ReviewFeedback> {
+		this.calls.push(`reviews ${pr.number}`);
+		if (this.error) throw this.error;
+		if (this.reviewError) throw this.reviewError;
+		return structuredClone(this.reviews[pr.number] ?? { threads: [], reviews: [] });
+	}
+	async mergePr(_cwd: string, number: number, head: string, method: MergeMethod): Promise<void> {
+		this.calls.push(`merge ${number} ${head} ${method}`);
+		if (this.error) throw this.error;
+		if (this.mergeError) throw this.mergeError;
+		for (const list of Object.values(this.prs))
+			for (const p of list) {
+				if (p.number !== number) continue;
+				if (p.headRefOid !== head) throw new GhError("other", "Head branch was modified. Review and try the merge again.");
+				p.state = "MERGED";
+			}
+		this.merges.push([number, head, method]);
 	}
 	count(prefix: string): number {
 		return this.calls.filter((c) => c.startsWith(prefix)).length;
@@ -93,4 +119,24 @@ export class ManualClock {
 		await obs.idle();
 		return t.ms;
 	}
+}
+
+/** A review thread with one comment (human unless isBot). */
+export function thread(id: string, over: Partial<GhReviewThread> = {}, comment: { id?: string; author?: string; body?: string; isBot?: boolean } = {}): GhReviewThread {
+	return {
+		id: `T_${id}`,
+		resolved: false,
+		path: "src/a.ts",
+		line: 12,
+		comments: [
+			{
+				id: comment.id ?? `C_${id}`,
+				author: comment.author ?? "alice",
+				isBot: !!comment.isBot,
+				body: comment.body ?? `fix ${id}`,
+				url: `https://github.com/o/r/pull/7#discussion_${id}`,
+			},
+		],
+		...over,
+	};
 }

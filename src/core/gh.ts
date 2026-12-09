@@ -65,6 +65,47 @@ export interface GhClient {
 	failedLogTail(cwd: string, check: FailedCheck, lines: number): Promise<string | undefined>;
 	/** How many commits `head` is behind `base` (both shas), or undefined when unknown. */
 	behindBy(cwd: string, baseSha: string, headSha: string): Promise<number | undefined>;
+	/** Review threads and the latest review of each reviewer on an open PR. */
+	reviewFeedback(cwd: string, pr: { number: number; url: string }): Promise<ReviewFeedback>;
+	/** Merge PR `number` only if its head is still `headSha` (`gh pr merge --match-head-commit`). */
+	mergePr(cwd: string, number: number, headSha: string, method: MergeMethod): Promise<void>;
+}
+
+export type MergeMethod = "squash" | "merge" | "rebase";
+
+export interface GhReviewComment {
+	id: string;
+	author: string;
+	/** Authored by a GitHub App / bot account. */
+	isBot: boolean;
+	body: string;
+	url?: string;
+}
+
+export interface GhReviewThread {
+	id: string;
+	resolved: boolean;
+	path?: string;
+	line?: number;
+	comments: GhReviewComment[];
+}
+
+export interface GhReview {
+	id: string;
+	author: string;
+	isBot: boolean;
+	/** APPROVED | CHANGES_REQUESTED | COMMENTED | DISMISSED | PENDING */
+	state: string;
+	body: string;
+	url?: string;
+	/** Commit the review was submitted on. */
+	commit?: string;
+}
+
+export interface ReviewFeedback {
+	threads: GhReviewThread[];
+	/** The latest review of each reviewer (GitHub's latestReviews). */
+	reviews: GhReview[];
 }
 
 // ---- mapping (pure) -------------------------------------------------------------------------
@@ -222,6 +263,54 @@ export function actionsIds(url: string | undefined): { run?: string; job?: strin
 	return m ? { run: m[1], job: m[2] } : {};
 }
 
+/** owner/name/number from a PR url (https://<host>/<owner>/<name>/pull/<n>). */
+export function prRef(url: string): { owner: string; name: string; number: number } | undefined {
+	const m = /^https?:\/\/[^/]+\/([^/]+)\/([^/]+)\/pull\/(\d+)/.exec(url);
+	return m ? { owner: m[1], name: m[2], number: Number(m[3]) } : undefined;
+}
+
+/** Review threads (last 100) and each reviewer's latest review, as in AO's GitHub observer. */
+export const REVIEW_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
+latestReviews(first:50){nodes{id state url body commit{oid} author{login __typename}}}
+reviewThreads(last:100){nodes{id isResolved path line comments(first:50){nodes{id body url author{login __typename}}}}}
+}}}`;
+
+// biome-ignore lint: untyped GraphQL JSON
+type Json = any;
+
+const isBot = (author: Json) => String(author?.__typename ?? "").toLowerCase() === "bot";
+
+/** Map the REVIEW_QUERY response. */
+export function parseReviewFeedback(json: Json): ReviewFeedback {
+	const pr = json?.data?.repository?.pullRequest;
+	if (!pr) throw new GhError("other", "gh api graphql: pull request not found");
+	const nodes = (x: Json): Json[] => (Array.isArray(x?.nodes) ? x.nodes.filter(Boolean) : []);
+	return {
+		reviews: nodes(pr.latestReviews).map((r) => ({
+			id: String(r.id ?? ""),
+			author: String(r.author?.login ?? ""),
+			isBot: isBot(r.author),
+			state: String(r.state ?? "").toUpperCase(),
+			body: String(r.body ?? ""),
+			url: r.url || undefined,
+			commit: r.commit?.oid || undefined,
+		})),
+		threads: nodes(pr.reviewThreads).map((t) => ({
+			id: String(t.id ?? ""),
+			resolved: !!t.isResolved,
+			path: t.path || undefined,
+			line: typeof t.line === "number" ? t.line : undefined,
+			comments: nodes(t.comments).map((c) => ({
+				id: String(c.id ?? ""),
+				author: String(c.author?.login ?? ""),
+				isBot: isBot(c.author),
+				body: String(c.body ?? ""),
+				url: c.url || undefined,
+			})),
+		})),
+	};
+}
+
 // ---- the real client --------------------------------------------------------------------------
 
 const TIMEOUT_MS = 30_000;
@@ -285,6 +374,18 @@ export class CliGhClient implements GhClient {
 			if (err instanceof GhError && err.kind !== "other") throw err;
 			return `<log fetch failed: ${(err as Error).message.split("\n")[0]}>`;
 		}
+	}
+
+	async reviewFeedback(cwd: string, pr: { number: number; url: string }): Promise<ReviewFeedback> {
+		const ref = prRef(pr.url);
+		if (!ref) throw new GhError("other", `cannot read review threads: unexpected PR url ${pr.url}`);
+		const out = await this.run(cwd, ["api", "graphql", "-f", `query=${REVIEW_QUERY}`, "-f", `owner=${ref.owner}`, "-f", `name=${ref.name}`, "-F", `number=${ref.number}`]);
+		return parseReviewFeedback(JSON.parse(out || "{}"));
+	}
+
+	async mergePr(cwd: string, number: number, headSha: string, method: MergeMethod): Promise<void> {
+		if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(headSha)) throw new GhError("other", `refusing to merge: invalid head sha "${headSha}"`);
+		await this.run(cwd, ["pr", "merge", String(number), `--${method}`, "--match-head-commit", headSha]);
 	}
 
 	async behindBy(cwd: string, baseSha: string, headSha: string): Promise<number | undefined> {
