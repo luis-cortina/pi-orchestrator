@@ -73,6 +73,26 @@ export interface PullRequestInfo {
 	gate?: { head: string; ready: boolean; reasons: string[]; at: number };
 }
 
+/** The automatic reviewer's state for one PR head: pending while a review runs, then its verdict (or failed). */
+export type AutoReviewState = NonNullable<PullRequestInfo["autoReview"]>;
+
+/** Automatic reviewer bookkeeping for the worker's PR (core-internal; reset when the PR url changes). */
+export interface AutoReviewBook {
+	url: string;
+	/** Reviews that reached a verdict on this PR (the round cap counts these). */
+	rounds: number;
+	/** The orchestrator was told the round cap was hit. */
+	capReported?: boolean;
+	/** Failed automatic attempts on head `failedHead` (retried up to a limit). */
+	failedHead?: string;
+	failures?: number;
+	/** Findings not delivered yet (the worker could not take them), for head `heldHead`. */
+	held?: string;
+	heldHead?: string;
+	/** Session file of the latest reviewer session (its transcript). */
+	sessionFile?: string;
+}
+
 /**
  * Dedup state of the PR feedback loop (CI / conflict / behind-base nudges and orchestrator notices),
  * persisted with the session so it survives a pi restart. Reset when the worker's PR url changes.
@@ -144,6 +164,8 @@ export interface SessionRecord {
 	pr?: PullRequestInfo;
 	/** PR feedback-loop dedup state (core-internal; the UI can ignore it). */
 	prFeedback?: PrFeedbackState;
+	/** Automatic reviewer bookkeeping (core-internal; the UI reads pr.autoReview instead). */
+	autoReviewBook?: AutoReviewBook;
 	/**
 	 * How the worker runs: "durable" (pi-durable, SQLite store) or "classic" (in-process pi
 	 * AgentSession with a session file). Undefined = classic (records from before the durable runtime).

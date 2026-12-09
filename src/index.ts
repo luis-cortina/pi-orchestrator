@@ -4,6 +4,7 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { AutoReviewer, reviewTool } from "./core/auto-review.ts";
 import { ChatStore } from "./core/chats.ts";
 import {
 	configFile,
@@ -31,7 +32,7 @@ import type { IntakeSettings } from "./core/intake.ts";
 import { hasGitHubOrigin, repoRoot } from "./core/worktree.ts";
 import { HANDOFF_MESSAGE, OrchestratorChat } from "./orchestrator-chat.ts";
 import { historyTool } from "./history-tool.ts";
-import { DEFAULT_NOTIFY, Escalator } from "./core/escalation.ts";
+import { DEFAULT_NOTIFY, Escalator, holdReadyForAutoMerge } from "./core/escalation.ts";
 import { DEFAULT_INTAKE, DEFAULT_INTAKE_MAX, IntakeObserver, INTAKE_MAX_LIMIT, INTAKE_POLL_MS, intakeTool, resolveOriginRepo } from "./core/intake.ts";
 import { execFile } from "node:child_process";
 import { git } from "./core/worktree.ts";
@@ -62,6 +63,12 @@ export function splitArgs(input: string): string[] {
 	const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
 	for (let m = re.exec(input); m; m = re.exec(input)) out.push(m[1] ?? m[2] ?? m[3]);
 	return out;
+}
+
+/** PI_ORCHESTRATOR_REVIEW_IDLE_MS: a whole number of ms >= 0; anything else means the default. */
+export function reviewIdleMs(value: string | undefined): number | undefined {
+	if (value === undefined || !/^\s*\d+\s*$/.test(value)) return undefined;
+	return Number(value);
 }
 
 export interface ExtensionOptions {
@@ -106,6 +113,8 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 	const gh = opts.gh ?? new CliGhClient();
 	/** PR feedback loop; created in session_start, runs only while the mode is on (never in the factory). */
 	let prObserver: PrObserver | undefined;
+	/** Automatic reviewer; fed by the PR observer, created with it in session_start. */
+	let reviewer: AutoReviewer | undefined;
 	let ctxRef: ExtensionContext | undefined;
 	let mode: ModeState = { active: false };
 	let orchestratorIdle = true;
@@ -126,6 +135,13 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 	let intake: IntakeObserver | undefined;
 	let stopEscalation: (() => void) | undefined;
 	pi.registerTool({ ...intakeTool(() => intake), defaultActive: false });
+	pi.registerTool({
+		...reviewTool(() => {
+			if (!reviewer) throw new Error(unavailable);
+			return reviewer;
+		}),
+		defaultActive: false,
+	});
 
 	const notify = (text: string, level: "info" | "warning" | "error") => {
 		try {
@@ -181,6 +197,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		pi.setActiveTools([...READ_ONLY_TOOLS.filter((t) => available.has(t)), ...ORCHESTRATOR_TOOL_NAMES]);
 		mode.active = true;
 		m.setActive(true);
+		reviewer?.start();
 		prObserver?.start();
 		intake?.start();
 		startAutoRestore(m);
@@ -195,6 +212,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		mode = { active: false };
 		prObserver?.stop();
 		intake?.stop();
+		reviewer?.stop().catch(() => {}); // running reviews stay pending and start again with the mode
 		orchChat.clearActivation();
 		orchChat.detach();
 		m?.setActive(false);
@@ -214,6 +232,8 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		intake = undefined;
 		stopEscalation?.();
 		stopEscalation = undefined;
+		await reviewer?.stop().catch(() => {});
+		reviewer = undefined;
 		let m: Manager | undefined;
 		try {
 			let root: string;
@@ -315,10 +335,16 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 				records: () => registry.all(),
 				isOwner: () => registry.isOwner(),
 				settings: () => registry.settings.notify ?? DEFAULT_NOTIFY,
+				holdReady: (r) => holdReadyForAutoMerge(r, !!registry.settings.autoMerge, (id) => mgr.isMerging(id)),
 				notice,
 			});
 			stopEscalation = registry.onChange(() => esc.schedule());
+			// after each observation (and so after a failed automatic merge of the previous poll), look again
+			prObserver.subscribe(() => esc.schedule());
 			esc.schedule();
+			const rv = new AutoReviewer({ target: mgr, host, idleMs: reviewIdleMs(process.env.PI_ORCHESTRATOR_REVIEW_IDLE_MS) });
+			reviewer = rv;
+			prObserver.subscribe((id) => rv.onObserved(id));
 		} catch (err) {
 			m = undefined; // not a git repository, or an unreadable registry: the mode is unavailable
 			chatStore?.close();
@@ -398,6 +424,9 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		intake = undefined;
 		stopEscalation?.();
 		stopEscalation = undefined;
+		// a running review stays pending on disk and starts again in the next session
+		await reviewer?.stop().catch(() => {});
+		reviewer = undefined;
 		const m = facade.current;
 		if (m) {
 			// marks running workers interrupted (on disk) before disposing them; restored on the next start
@@ -632,10 +661,11 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 							break;
 						}
 						const usage =
-							"usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | autoMerge on|off | requireCi on|off | ciGrace <seconds> | intake on|off|label <name|none>|assignee <login|@me|*|none|any>|max <n> | notify on|off|command <cmd>|command off]";
+							"usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | autoMerge on|off | requireCi on|off | ciGrace <seconds> | intake on|off|label <name|none>|assignee <login|@me|*|none|any>|max <n> | notify on|off|command <cmd>|command off | autoReview on|off | reviewRounds <n>]";
 						if (!key) {
+							const review = reviewer ? `\nautoReview ${reviewer.enabled ? "on" : "off"}\nreviewRounds ${reviewer.rounds}` : "";
 							say(
-								`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%\nautoMerge ${st.autoMerge ? "on" : "off"}\nrequireCi ${st.requireCi ? "on" : "off"}\nciGrace ${m.ciPolicy().graceSec}s`,
+								`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%\nautoMerge ${st.autoMerge ? "on" : "off"}\nrequireCi ${st.requireCi ? "on" : "off"}\nciGrace ${m.ciPolicy().graceSec}s${review}`,
 							);
 							break;
 						}
@@ -661,6 +691,16 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 							const n = Number(value.replace(/s$/, ""));
 							m.setCiGrace(n);
 							say(`ciGrace ${n}s`);
+						} else if (key === "autoReview" || key === "reviewRounds") {
+							if (!reviewer) throw new Error(unavailable);
+							if (key === "autoReview") {
+								if (value !== "on" && value !== "off") throw new Error(usage);
+								reviewer.setEnabled(value === "on");
+								say(`autoReview ${value}`);
+							} else {
+								reviewer.setRounds(Number(value));
+								say(`reviewRounds ${Number(value)}`);
+							}
 						} else if (key === "rolloverAt") {
 							const n = Number(String(value ?? "").replace(/%$/, ""));
 							m.setRolloverAt(n);

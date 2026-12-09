@@ -12,7 +12,11 @@
  * PR-seen and CI-green reports, the worker gets AO's CI and merge-conflict messages. Then a (fake) review
  * comment reaches the worker, blocks the merge gate and `/orchestrator merge` refuses; once the thread is
  * resolved the merge goes through pinned to the head, and the worker is done: terminated, its clean
- * worktree removed and its merged branch deleted. Exits non-zero on failure.
+ * worktree removed and its merged branch deleted (autoReview is off, the default, so this never depends on
+ * a model's verdict). Then a second worker opens PR #2, autoReview goes on and a real, read-only reviewer
+ * session reviews its head: the verdict is recorded, only read-only tools were used, and the merge gate
+ * matches whatever verdict came back (approved: ready; changes_requested: blocked with the reason, and the
+ * findings reach the worker). Exits non-zero on failure.
  */
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -169,6 +173,7 @@ async function main(): Promise<number> {
 		...gitEnv,
 		PI_ORCHESTRATOR_HOME: home,
 		PI_ORCHESTRATOR_PR_POLL_MS: String(POLL_MS),
+		PI_ORCHESTRATOR_REVIEW_IDLE_MS: "0",
 		PATH: `${FAKE_GH_DIR}:${process.env.PATH}`,
 		FAKE_GH_STATE: ghState,
 		FAKE_GH_LOG: ghLog,
@@ -184,7 +189,7 @@ async function main(): Promise<number> {
 			'Spawn exactly one worker named "smoke file", with publish set to true, and this task: "Create the file by running exactly this shell command: printf \'smoke ok\\n\' > SMOKE.txt (do not write the file any other way). ' +
 			"Commit it on your current branch with the message: add smoke file. Push the branch and open a pull request with gh as your instructions describe " +
 			"(title: add smoke file). Then call orch_report with kind done and a one-line note that includes the PR URL. " +
-			'Later you may receive automated CI, merge-conflict or review-comment messages: they are part of a smoke test, so do not change, commit or push anything and do not run gh; just reply with the single word ack." ' +
+			'Later you may receive automated CI, merge-conflict, code-review or review-comment messages: they are part of a smoke test, so do not change, commit or push anything and do not run gh; just reply with the single word ack." ' +
 			"Do not do anything else and do not spawn more than one worker.";
 		const p = await rpc.send({ type: "prompt", message: task });
 		check("orchestrator prompt accepted", p.success === true, JSON.stringify(p));
@@ -286,8 +291,9 @@ async function main(): Promise<number> {
 			rpc.notifications().at(-1),
 		);
 
+		const readReg = () => JSON.parse(readFileSync(join(home, keyDir!, "registry.json"), "utf8")).sessions[0] ?? {};
+
 		// ---- review comments and the merge gate ----
-		const readReg = () => JSON.parse(readFileSync(join(home, keyDir!, "registry.json"), "utf8")).sessions[0];
 		const reviewThread = (resolved: boolean) => ({
 			id: "PRRT_smoke1",
 			isResolved: resolved,
@@ -330,6 +336,75 @@ async function main(): Promise<number> {
 		check("clean worktree removed", !existsSync(wt));
 		check("merged branch deleted", trySh(repo, `git rev-parse --verify --quiet refs/heads/${w.branch}`) === undefined);
 		check("git worktree list no longer has it", !sh(repo, "git worktree list").includes(wt));
+
+		// ---- automatic reviewer: a real, read-only reviewer session on a second worker's PR ----
+		// separate from the merge flow above, so no merge check depends on what the model answers
+		const W2 = "smoke-repo-2";
+		const reg2 = () => (JSON.parse(readFileSync(join(home, keyDir!, "registry.json"), "utf8")).sessions as Rec[]).find((x) => x.id === W2) ?? {};
+		const task2 =
+			'Spawn exactly one more worker named "review target", with publish set to true, and this task: "Create the file by running exactly this shell command: printf \'review me\\n\' > REVIEW.txt (do not write the file any other way). ' +
+			"Commit it on your current branch with the message: add review file. Push the branch and open a pull request with gh as your instructions describe " +
+			"(title: add review file). Then call orch_report with kind done and a one-line note that includes the PR URL. " +
+			'Later you may receive automated code-review messages: they are part of a smoke test, so do not change, commit or push anything and do not run gh; just reply with the single word ack." ' +
+			"Do not do anything else.";
+		await rpc.send({ type: "prompt", message: task2 });
+		await waitUntil(() => reg2().pr?.number === 2 && reg2().pr?.state === "open" && reg2().pr, TIMEOUT_MS, "the second worker's PR #2");
+		check("second worker opened PR #2", true);
+		await rpc.send({ type: "prompt", message: "/orchestrator config autoReview on" });
+		await rpc.waitFor((r) => r.type === "extension_ui_request" && r.message === "autoReview on", 15_000, "autoReview on notification");
+		const reviewed = await waitUntil(
+			() => {
+				const ar = reg2().pr?.autoReview;
+				return ar && ar.verdict !== "pending" ? ar : undefined;
+			},
+			TIMEOUT_MS,
+			"the automatic review verdict",
+		);
+		const head2 = String(reg2().pr?.headSha ?? "");
+		check(
+			"automatic review reached a verdict on the PR head",
+			reviewed.head === head2 && (reviewed.verdict === "approved" || reviewed.verdict === "changes_requested"),
+			JSON.stringify(reviewed),
+		);
+		console.log(`      review: ${reviewed.verdict}: ${reviewed.summary ?? ""}`);
+		const book = reg2().autoReviewBook ?? {};
+		check("review round recorded", book.rounds === 1, JSON.stringify(book));
+		const reviewerFile = String(book.sessionFile ?? "");
+		const reviewerLog = reviewerFile && existsSync(reviewerFile) ? readFileSync(reviewerFile, "utf8") : "";
+		const reviewerTools = [...reviewerLog.matchAll(/"type":"toolCall"[^}]*?"name":"([^"]+)"/g)].map((m) => m[1]);
+		check(
+			"reviewer used only read-only tools and submitted its verdict",
+			reviewerTools.includes("submit_review") && reviewerTools.every((t) => ["read", "grep", "find", "ls", "git_diff", "git_log", "submit_review"].includes(t)),
+			`tools: ${reviewerTools.join(", ")} (${reviewerFile})`,
+		);
+		const ids = (JSON.parse(readFileSync(join(home, keyDir!, "registry.json"), "utf8")).sessions as Rec[]).map((x) => String(x.id));
+		check("reviewer is not listed as a worker", JSON.stringify(ids) === JSON.stringify(["smoke-repo-1", W2]), JSON.stringify(ids));
+		check("review checkout removed", !sh(repo, "git worktree list").includes(join(home, keyDir!, "reviews")), sh(repo, "git worktree list"));
+		// the merge gate reads the verdict, whichever it is
+		const want = `automatic review changes requested on ${head2.slice(0, 7)}`;
+		const gate2 = await waitUntil(
+			() => {
+				const g = reg2().pr?.gate;
+				if (!g || g.head !== head2) return undefined;
+				if (reviewed.verdict === "approved") return g.ready === true ? g : undefined;
+				return g.ready === false && g.reasons?.some((x: string) => x.startsWith(want)) ? g : undefined;
+			},
+			60_000,
+			`the merge gate to match the ${reviewed.verdict} verdict`,
+		);
+		console.log(`      path: reviewer answered ${reviewed.verdict}; gate ${gate2.ready ? "ready" : `blocked: ${gate2.reasons.join("; ")}`}`);
+		check(`merge gate matches the verdict (${reviewed.verdict})`, true);
+		if (reviewed.verdict === "changes_requested")
+			await waitUntil(() => /The automatic code reviewer requested changes on PR #2/.test(sessionText()), 90_000, "the review findings in the worker session");
+		check(
+			"findings reached the worker (changes_requested) or nothing was sent (approved)",
+			reviewed.verdict === "approved" ? !/automatic code reviewer requested changes on PR #2/.test(sessionText()) : true,
+		);
+		await new Promise((r) => setTimeout(r, POLL_MS * 3));
+		check("the same head is not reviewed twice", reg2().autoReviewBook?.rounds === 1 && reg2().pr?.autoReview?.at === reviewed.at, JSON.stringify(reg2().pr?.autoReview));
+		await rpc.send({ type: "prompt", message: `/orchestrator kill ${W2}` });
+		await rpc.waitFor((r) => r.type === "extension_ui_request" && new RegExp(`${W2} terminated`).test(r.message ?? ""), 30_000, "kill notification");
+		check("second worker terminated", reg2().terminated === true, JSON.stringify(reg2().status));
 	} catch (err) {
 		check("scenario completed", false, (err as Error).stack ?? String(err));
 		const tail = rpc.log.slice(-15).map((r) => JSON.stringify(r).slice(0, 300));

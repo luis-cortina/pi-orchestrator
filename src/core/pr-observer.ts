@@ -61,6 +61,8 @@ export interface PrObserverTarget {
 	remoteBranchSha(branch: string): Promise<string | undefined>;
 	/** requireCi / ciGraceSec settings for the merge gate (default: not required, 120 s grace). */
 	ciPolicy?(): Omit<CiPolicy, "headSeenAt">;
+	/** The automatic-review part of the gate policy for this worker's PR (autoReview setting, round cap). */
+	reviewPolicy?(r: SessionRecord): Pick<CiPolicy, "autoReview" | "reviewCapped">;
 	/**
 	 * After an observation that completed: merge the PR if autoMerge is on and `gate`, the gate this
 	 * observation just computed, is ready (never throws).
@@ -174,6 +176,8 @@ export class PrObserver {
 	private nextDelay = 0;
 	/** In-flight tick, so tests (and stop) can await it. */
 	private inflight: Promise<void> | undefined;
+	/** Called with a worker id after each observation of its PR (the auto reviewer learns about new heads here). */
+	private observers = new Set<(id: string) => void>();
 
 	constructor(opts: PrObserverOptions) {
 		this.o = { intervalMs: POLL_MS, maxBackoffMs: MAX_BACKOFF_MS, behindBaseCompare: false, ...opts };
@@ -205,6 +209,12 @@ export class PrObserver {
 		this.gen++;
 		this.cancel?.();
 		this.cancel = undefined;
+	}
+
+	/** Subscribe to PR observations: `fn(workerId)` runs after the worker's PR was observed and persisted. */
+	subscribe(fn: (id: string) => void): () => void {
+		this.observers.add(fn);
+		return () => this.observers.delete(fn);
 	}
 
 	/** Wait for a poll in progress (tests). */
@@ -277,6 +287,12 @@ export class PrObserver {
 				gate = await this.observe(r, pr);
 			} catch (err) {
 				if (err instanceof GhError) throw err;
+			} finally {
+				for (const fn of this.observers) {
+					try {
+						fn(r.id);
+					} catch {}
+				}
 			}
 			// only after an observation that completed in this poll, with the gate it computed
 			if (gate) await t.autoMerge?.(r.id, gate);
@@ -318,7 +334,7 @@ export class PrObserver {
 			if (r.pr?.url === next.url && r.pr.autoReview) next.autoReview = r.pr.autoReview;
 			const headSeen = next.headSha && fb.headSeen?.sha !== next.headSha ? { sha: next.headSha, at: now } : fb.headSeen;
 			if (next.state === "open") {
-				const gate = computeGate(next, gpr, review, now, { ...t.ciPolicy?.(), headSeenAt: headSeen?.at });
+				const gate = computeGate(next, gpr, review, now, { ...t.ciPolicy?.(), ...t.reviewPolicy?.(r), headSeenAt: headSeen?.at });
 				next.gate = sameGate(gate, r.pr?.gate) ? r.pr!.gate : gate;
 			}
 			pr = next;

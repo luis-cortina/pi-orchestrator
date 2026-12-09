@@ -75,6 +75,10 @@ export interface OrchestratorSettings {
 	intake?: import("./intake.ts").IntakeSettings;
 	/** Human escalation (absent = DEFAULT_NOTIFY: on, no command). */
 	notify?: import("./escalation.ts").NotifySettings;
+	/** Review every new head of a worker's PR with the automatic reviewer (absent = off, like AO). */
+	autoReview?: boolean;
+	/** Automatic review rounds per PR before they stop (absent = 5). */
+	reviewRounds?: number;
 	/** Merge a worker's PR automatically when its merge gate turns ready (default false). */
 	autoMerge?: boolean;
 	/** A PR with no CI checks never passes the merge gate (default false: it passes after ciGraceSec). */

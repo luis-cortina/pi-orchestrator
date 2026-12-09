@@ -16,6 +16,7 @@ export const ORCHESTRATOR_TOOL_NAMES = [
 	"orch_cleanup",
 	"orch_history",
 	"orch_intake",
+	"orch_review",
 	"orch_merge",
 ] as const;
 
@@ -44,6 +45,7 @@ export function prSummary(pr: SessionRecord["pr"]): string {
 	parts.push(pr.mergeable);
 	if (pr.behindBase) parts.push("behind");
 	if (pr.reviewDecision !== "none") parts.push(pr.reviewDecision);
+	if (pr.autoReview?.head === pr.headSha) parts.push(`review:${pr.autoReview.verdict}`);
 	if (pr.gate && pr.gate.head === pr.headSha) parts.push(pr.gate.ready ? "ready" : "blocked");
 	return parts.join(" ");
 }

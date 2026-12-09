@@ -3,7 +3,9 @@
  *
  * Events, derived from the worker records whenever the registry changes:
  * - needs_input: a worker's last report is needs_input;
- * - ready_to_merge: a worker's open PR has `pr.gate.ready` (the merge gate is computed elsewhere);
+ * - ready_to_merge: a worker's open PR has `pr.gate.ready` (the merge gate is computed elsewhere); with autoMerge
+ *   on, only once the automatic merge of that head was tried and did not merge it (a PR merged automatically
+ *   never notifies);
  * - stuck: a worker's last report is stuck, or its PR ran out of repair budget (prFeedback.repairBudgetReported).
  *
  * Each event has a key (session + report time, PR url + head, ...). A key is acted on once: the keys are
@@ -50,8 +52,11 @@ export interface EscalationEvent {
 	at: number;
 }
 
-/** The events the records show right now (deduplication is the caller's). */
-export function escalationEvents(records: SessionRecord[], repo: string): EscalationEvent[] {
+/**
+ * The events the records show right now (deduplication is the caller's). `holdReady(r)`: the ready-to-merge
+ * event of `r` is not due yet (autoMerge will merge it); it is left out, so it is not recorded either.
+ */
+export function escalationEvents(records: SessionRecord[], repo: string, holdReady?: (r: SessionRecord) => boolean): EscalationEvent[] {
 	const out: EscalationEvent[] = [];
 	for (const r of records) {
 		if (r.terminated || r.kind !== "worker") continue;
@@ -69,7 +74,7 @@ export function escalationEvents(records: SessionRecord[], repo: string): Escala
 		if (rep?.kind === "stuck")
 			out.push({ ...base, type: "stuck", key: `stuck:${r.id}:${rep.at}`, text: `${who} is stuck: ${oneLine(rep.note)}`, note: rep.note, at: rep.at });
 		const pr = r.pr;
-		if (pr?.state === "open" && pr.gate?.ready)
+		if (pr?.state === "open" && pr.gate?.ready && !holdReady?.(r))
 			out.push({
 				...base,
 				type: "ready_to_merge",
@@ -89,6 +94,17 @@ export function escalationEvents(records: SessionRecord[], repo: string): Escala
 			});
 	}
 	return out;
+}
+
+/**
+ * With autoMerge on, a ready PR is the machine's to merge: hold its ready-to-merge notification until the
+ * automatic merge of that head was attempted (prFeedback.autoMergeSha) and is no longer running. Merged → the
+ * PR is no longer open and nothing is sent; failed → the PR is still open and the human is told.
+ */
+export function holdReadyForAutoMerge(r: SessionRecord, autoMerge: boolean, merging: (id: string) => boolean): boolean {
+	if (!autoMerge) return false;
+	const head = r.pr?.gate?.head;
+	return r.prFeedback?.autoMergeSha !== head || merging(r.id);
 }
 
 function oneLine(s: string, max = 200): string {
@@ -138,6 +154,8 @@ export interface EscalatorOptions {
 	records: () => SessionRecord[];
 	isOwner: () => boolean;
 	settings: () => NotifySettings;
+	/** See escalationEvents: hold a ready-to-merge event while autoMerge is still to merge the PR. */
+	holdReady?: (r: SessionRecord) => boolean;
 	notice: (text: string, level: "info" | "warning") => void;
 	/** Terminal output (default: process.stdout when it is a TTY). */
 	terminal?: (seq: string) => void;
@@ -196,7 +214,7 @@ export class Escalator {
 		this.keys = undefined; // another process may have owned the repo meanwhile: read the file again
 		const { keys, fresh } = this.load();
 		const known = new Set(keys);
-		const events = escalationEvents(this.o.records(), this.o.repo).filter((e) => !known.has(e.key));
+		const events = escalationEvents(this.o.records(), this.o.repo, this.o.holdReady).filter((e) => !known.has(e.key));
 		if (!events.length && !fresh) return [];
 		for (const e of events) keys.push(e.key);
 		if (keys.length > KEYS_MAX) keys.splice(0, keys.length - KEYS_MAX);

@@ -111,13 +111,13 @@ test("extension: /orchestrator config shows and changes autoRestore, runtime and
 			await cmd.handler(args, ctx);
 			return said.at(-1)!;
 		};
-		assert.equal(await run("config"), "autoRestore on\nruntime durable (new workers)\nrolloverAt 70%\nautoMerge off\nrequireCi off\nciGrace 120s");
+		assert.equal(await run("config"), "autoRestore on\nruntime durable (new workers)\nrolloverAt 70%\nautoMerge off\nrequireCi off\nciGrace 120s\nautoReview off\nreviewRounds 5");
 		assert.equal(await run("config runtime classic"), "runtime classic for new workers (existing workers keep theirs)");
 		assert.equal(await run("config rolloverAt 60%"), "rolloverAt 60%");
-		assert.equal(await run("config"), "autoRestore on\nruntime classic (new workers)\nrolloverAt 60%\nautoMerge off\nrequireCi off\nciGrace 120s");
+		assert.equal(await run("config"), "autoRestore on\nruntime classic (new workers)\nrolloverAt 60%\nautoMerge off\nrequireCi off\nciGrace 120s\nautoReview off\nreviewRounds 5");
 		assert.match(await run("config requireCi on"), /^requireCi on: a PR with no CI checks never passes/);
 		assert.equal(await run("config ciGrace 30"), "ciGrace 30s");
-		assert.match(await run("config"), /\nrequireCi on\nciGrace 30s$/);
+		assert.match(await run("config"), /\nrequireCi on\nciGrace 30s\n/);
 		assert.match(await run("config ciGrace -1"), /ciGrace must be/);
 		assert.match(await run("config ciGrace"), /usage: \/orchestrator config/);
 		assert.equal(await run("config requireCi off"), "requireCi off");
@@ -125,6 +125,11 @@ test("extension: /orchestrator config shows and changes autoRestore, runtime and
 		assert.match(await run("config"), /\nautoMerge on\n/);
 		assert.match(await run("config autoMerge maybe"), /usage: \/orchestrator config .*autoMerge on\|off/);
 		assert.equal(await run("config autoMerge off"), "autoMerge off");
+		assert.equal(await run("config autoReview on"), "autoReview on");
+		assert.equal(await run("config reviewRounds 3"), "reviewRounds 3");
+		assert.match(await run("config autoReview maybe"), /usage: \/orchestrator config .*autoReview on\|off/);
+		assert.match(await run("config reviewRounds 0"), /reviewRounds must be/);
+		assert.match(await run("config"), /autoReview on\nreviewRounds 3$/, "persisted settings, rejected values change nothing");
 		assert.match(await run("config runtime fast"), /usage: \/orchestrator config/);
 		assert.match(await run("config rolloverAt 99"), /rolloverAt must be/);
 		assert.match(await run("config"), /rolloverAt 60%/, "a rejected value changes nothing");

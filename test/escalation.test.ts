@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type EscalationEvent, Escalator, escalationEvents, KEYS_MAX, type NotifySettings, runCommand, terminalSequence } from "../src/core/escalation.ts";
+import { type EscalationEvent, Escalator, escalationEvents, holdReadyForAutoMerge, KEYS_MAX, type NotifySettings, runCommand, terminalSequence } from "../src/core/escalation.ts";
 import type { PullRequestInfo } from "../src/types.ts";
 import { PrObserver, REPAIR_BUDGET } from "../src/core/pr-observer.ts";
+import { GhError } from "../src/core/gh.ts";
 import { FakeGh, failing, ghPr, ManualClock, passing, pending } from "./helpers/fake-gh.ts";
 import { type Harness, harness, sh } from "./helpers/fixtures.ts";
 
@@ -303,4 +304,89 @@ test("escalation through the real PR observer: the merge gate turning ready noti
 	} finally {
 		s.cleanup();
 	}
+});
+
+/** A publishing worker with a pushed branch, the real PR observer and an Escalator wired like index.ts. */
+async function observed() {
+	const gh = new FakeGh();
+	const h = await harness({ gh });
+	const s = await setup(h);
+	const obs = new PrObserver({ target: h.m, gh, notice: () => {}, schedule: new ManualClock().schedule, now: () => Date.now() });
+	h.m.setActive(true);
+	const esc = new Escalator({
+		dir: h.registry.dir,
+		repo: h.repo,
+		cwd: h.repo,
+		records: () => h.registry.all(),
+		isOwner: () => h.registry.isOwner(),
+		settings: () => s.settings,
+		holdReady: (r) => holdReadyForAutoMerge(r, !!h.registry.settings.autoMerge, (id) => h.m.isMerging(id)),
+		notice: (text, level) => s.notes.push({ text, level }),
+		terminal: () => {},
+	});
+	const stops = [h.registry.onChange(() => esc.schedule()), obs.subscribe(() => esc.schedule())];
+	esc.scan(); // baseline
+	const id = await worker(s);
+	const branch = h.m.get(id)!.branch;
+	sh(h.repo, `git update-ref refs/remotes/origin/${branch} ${branch}`);
+	const head = sh(h.repo, `git rev-parse ${branch}`);
+	gh.prs[branch] = [ghPr({ headRefName: branch, headRefOid: head, statusCheckRollup: [passing()] })];
+	const poll = async () => {
+		await obs.poll();
+		await new Promise((r) => setTimeout(r, 0));
+	};
+	const ready = () => s.notes.filter((n) => /is ready to merge/.test(n.text));
+	return { s, h, gh, id, head, poll, ready, stop: () => stops.forEach((f) => f()) };
+}
+
+test("escalation with autoMerge: a PR merged automatically never notifies ready-to-merge", async () => {
+	const o = await observed();
+	try {
+		o.h.m.setAutoMerge(true);
+		await o.poll();
+		assert.deepEqual(o.gh.merges, [[7, o.head, "squash"]]);
+		assert.equal(o.h.m.get(o.id)?.pr?.state, "merged");
+		await o.poll();
+		assert.equal(o.ready().length, 0);
+	} finally {
+		o.stop();
+		o.s.cleanup();
+	}
+});
+
+test("escalation with autoMerge: a failed automatic merge notifies ready-to-merge once", async () => {
+	const o = await observed();
+	try {
+		o.h.m.setAutoMerge(true);
+		o.gh.mergeError = new GhError("other", "base branch policy prohibits the merge");
+		await o.poll();
+		assert.equal(o.h.m.get(o.id)?.prFeedback?.autoMergeSha, o.head, "the attempt was made");
+		assert.equal(o.h.m.get(o.id)?.pr?.state, "open");
+		await o.poll(); // the next observation: the attempt is over and the PR is still open
+		assert.equal(o.ready().length, 1);
+		await o.poll();
+		await o.poll();
+		assert.equal(o.ready().length, 1, "once");
+	} finally {
+		o.stop();
+		o.s.cleanup();
+	}
+});
+
+test("escalation with autoMerge off: ready notifies at once; holdReadyForAutoMerge rules", async () => {
+	const o = await observed();
+	try {
+		await o.poll();
+		assert.equal(o.ready().length, 1);
+		assert.equal(o.gh.merges.length, 0);
+	} finally {
+		o.stop();
+		o.s.cleanup();
+	}
+	const rec = (sha?: string) => ({ id: "w", pr: { gate: { head: "h" } }, prFeedback: sha ? { url: "u", autoMergeSha: sha } : undefined }) as never;
+	assert.equal(holdReadyForAutoMerge(rec(), false, () => false), false);
+	assert.equal(holdReadyForAutoMerge(rec(), true, () => false), true, "not attempted yet");
+	assert.equal(holdReadyForAutoMerge(rec("old"), true, () => false), true, "attempted on another head");
+	assert.equal(holdReadyForAutoMerge(rec("h"), true, () => true), true, "merge running");
+	assert.equal(holdReadyForAutoMerge(rec("h"), true, () => false), false, "attempted, over, still open");
 });
