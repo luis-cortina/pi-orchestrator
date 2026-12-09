@@ -14,6 +14,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { RetryState } from "../types.ts";
 
 export const CHATS_FILE = "orchestrator.sqlite";
 
@@ -34,6 +35,8 @@ export interface Chat {
 	activate?: boolean;
 	/** Set once this chat rolled over to a newer one. */
 	closedAt?: number;
+	/** Its automatic rollover keeps failing: backoff state (core/retry.ts). */
+	retry?: RetryState;
 }
 
 export interface ChatEntry {
@@ -57,6 +60,7 @@ interface ChatRow {
 	pending_upto: string | null;
 	activate: number | null;
 	closed_at: number | null;
+	retry?: string | null;
 }
 
 const toChat = (r: ChatRow): Chat => ({
@@ -69,6 +73,7 @@ const toChat = (r: ChatRow): Chat => ({
 	...(r.pending_upto !== null ? { pendingUpTo: r.pending_upto } : {}),
 	...(r.activate ? { activate: true } : {}),
 	...(r.closed_at !== null ? { closedAt: r.closed_at } : {}),
+	...(r.retry ? { retry: JSON.parse(r.retry) as RetryState } : {}),
 });
 
 export class ChatStore {
@@ -117,6 +122,7 @@ export class ChatStore {
 		const cols = new Set((this.conn!.prepare("PRAGMA table_info(chats)").all() as Array<{ name: string }>).map((c) => c.name));
 		if (!cols.has("pending_upto")) this.conn!.exec("ALTER TABLE chats ADD COLUMN pending_upto TEXT");
 		if (!cols.has("activate")) this.conn!.exec("ALTER TABLE chats ADD COLUMN activate INTEGER");
+		if (!cols.has("retry")) this.conn!.exec("ALTER TABLE chats ADD COLUMN retry TEXT");
 	}
 
 	close(): void {
@@ -164,6 +170,11 @@ export class ChatStore {
 	/** Step 1 of a rollover: the handoff for `id` is written. */
 	setPending(id: number, handoff: string, upTo?: string): void {
 		this.db.prepare("UPDATE chats SET pending = ?, pending_upto = ? WHERE id = ?").run(handoff, upTo ?? null, id);
+	}
+
+	/** The rollover backoff of this chat (undefined clears it). */
+	setRetry(id: number, retry: RetryState | undefined): void {
+		this.db.prepare("UPDATE chats SET retry = ? WHERE id = ?").run(retry ? JSON.stringify(retry) : null, id);
 	}
 
 	/** Ask the next opening of this chat's session to turn the mode on (or clear it). */

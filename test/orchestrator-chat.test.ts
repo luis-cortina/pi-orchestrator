@@ -183,7 +183,7 @@ test("rollover: the command starts a new chat linked to the old one, seeded with
 		const oldId = r.chat.current!.id;
 		r.chat.mirror({ role: "user", content: "remember: never merge without asking" });
 		const said = await r.chat.rollover(c as never);
-		assert.match(said, /rolled over to orchestrator chat #2; chat #1 is kept at/);
+		assert.match(said ?? "", /rolled over to orchestrator chat #2; chat #1 is kept at/);
 		assert.deepEqual(calls.newSession, [{ parentSession: old }]);
 		const latest = r.store.latest()!;
 		assert.equal(latest.sessionFile, r.newFiles[0]);
@@ -247,7 +247,7 @@ test("rollover: a new chat whose file never reached the disk is re-created from 
 		await sleep(30);
 		assert.deepEqual(next.sent, [ROLLOVER_COMMAND]);
 		const said = await next.chat.rollover(b.c as never);
-		assert.match(said, /re-created orchestrator chat #2/);
+		assert.match(said ?? "", /re-created orchestrator chat #2/);
 		assert.equal(next.completions.length, 0);
 		assert.equal(next.store.latest()?.id, 2);
 		assert.equal(next.store.latest()?.sessionFile, next.newFiles[0], "the chat moved to the new file");

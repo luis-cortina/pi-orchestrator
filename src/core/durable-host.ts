@@ -39,6 +39,7 @@ import { join } from "node:path";
 import { ChildTracker, EnvPool, type OrphanReport } from "./durable-env.ts";
 import { handoffRequest, serializeTranscript, WORKER_HANDOFF_SYSTEM, workerHandoffMessage } from "./handoff.ts";
 import type { SessionHost, StartOptions, WorkerEvent, WorkerHandle } from "./host.ts";
+import { failed, failureNotice, mayRetry, type RetryState } from "./retry.ts";
 
 // biome-ignore lint: heterogeneous tool definitions
 type AnyTool = ToolDefinition<any, any>;
@@ -277,6 +278,8 @@ export interface DurableHostDeps extends Omit<DurableStoreOptions, "dir" | "mode
 	rolloverAt?: () => number;
 	/** Absolute rollover threshold in tokens (tests); overrides rolloverAt. */
 	rolloverTokens?: number;
+	/** Clock for the rollover backoff (tests). */
+	now?: () => number;
 }
 
 export class DurableSessionHost implements SessionHost {
@@ -402,6 +405,8 @@ class DurableHandle implements WorkerHandle {
 	/** A finished note whose reset was deferred, and the newest entry it covers. */
 	private keptNote: { note: string; upTo: number } | undefined;
 	private disposed = false;
+	/** Backoff of a rollover that keeps failing (persisted by the manager through rollover_retry events). */
+	private retry: RetryState | undefined;
 	private readonly onEvent: (e: WorkerEvent) => void;
 	private readonly conv: Conversation;
 	private readonly h: Harness;
@@ -421,6 +426,7 @@ class DurableHandle implements WorkerHandle {
 		this.models = models;
 		this.d = d;
 		this.conversationId = conv.id as number;
+		this.retry = opts.rolloverRetry;
 		this.onEvent = (e) => {
 			if (!this.disposed) onEvent(e);
 		};
@@ -591,11 +597,39 @@ class DurableHandle implements WorkerHandle {
 	}
 
 	/**
+	 * `/orchestrator rollover <id>`: roll over now, whatever the context use, and start the backoff over.
+	 * Refused while the worker has work; a failure is thrown (the caller reports it).
+	 */
+	async rolloverNow(): Promise<string> {
+		if (this.rolling) return "a rollover is already running";
+		if (this.hasWork() || (await this.busyInStore())) throw new Error(`${this.opts.id} is busy; retry the rollover once it is idle`);
+		if (this.lastContext?.kind !== "pi.assistant") return `${this.opts.id} has nothing new to roll over`;
+		this.setRetry(undefined);
+		const outcome = await this.maybeRollover(this.lastContext, true);
+		if (outcome.kind === "failed") throw new Error(`rollover of ${this.opts.id} failed: ${outcome.error}`);
+		if (outcome.kind === "deferred") return `${this.opts.id} got new work; the rollover runs at its next settle`;
+		if (outcome.kind === "rolled") return `${this.opts.id} rolled over to a handoff note`;
+		return `${this.opts.id}: nothing to roll over`;
+	}
+
+	private setRetry(next: RetryState | undefined): void {
+		if (!next && !this.retry) return;
+		this.retry = next;
+		this.onEvent({ type: "rollover_retry", state: next });
+	}
+
+	/**
 	 * At the end of a run (or when re-attached idle): past the threshold, write a handoff note and reset
 	 * the conversation to it. `last` is the newest answer; a reset after it means it was rolled over.
+	 * A rollover that fails is retried with a backoff and a cap (core/retry.ts), not at every settle;
+	 * `manual` (rolloverNow) ignores the threshold and the backoff, and leaves the reporting to its caller.
 	 */
-	private async maybeRollover(last: EntryRecord | undefined): Promise<void> {
-		if (last?.kind !== "pi.assistant") return;
+	private async maybeRollover(
+		last: EntryRecord | undefined,
+		manual = false,
+	): Promise<{ kind: "skipped" | "rolled" | "deferred" } | { kind: "failed"; error: string }> {
+		if (last?.kind !== "pi.assistant") return { kind: "skipped" };
+		const now = this.d.now ?? Date.now;
 		const msg = (last.model ?? [])[0] as AnyMsg | undefined;
 		const tokens = usageTokens(msg);
 		const threshold = rolloverThreshold(
@@ -603,13 +637,20 @@ class DurableHandle implements WorkerHandle {
 			this.d.rolloverAt?.() ?? 70,
 			this.d.rolloverTokens ?? (Number(process.env.PI_ORCHESTRATOR_ROLLOVER_TOKENS) || undefined),
 		);
-		if (!tokens || tokens < threshold || this.rolling || this.disposed) return;
+		if (this.rolling || this.disposed) return { kind: "skipped" };
+		if (!manual && (!tokens || tokens < threshold || !mayRetry(this.retry, now()))) return { kind: "skipped" };
 		// new work already on its way: a reset now would end its run; the next settle tries again
-		if (this.hasWork()) return;
+		if (this.hasWork()) return { kind: "deferred" };
 		this.rolling = true;
 		this.rollAbort = new AbortController();
 		const signal = this.rollAbort.signal;
 		this.onEvent({ type: "notice", text: `context at ${tokens} tokens: writing a handoff note and rolling over` });
+		const rolled = () => {
+			if (this.retry?.failures && !manual)
+				this.d.notice?.(`orchestrator: rollover of ${this.opts.id} succeeded after ${this.retry.failures} failed attempt(s)`, "info");
+			this.setRetry(undefined);
+			return { kind: "rolled" as const };
+		};
 		try {
 			const view = await this.conv.context(ctx);
 			const upTo = Math.max(0, ...view.entries.map((e) => e.id as number));
@@ -619,9 +660,12 @@ class DurableHandle implements WorkerHandle {
 				const since = view.entries.flatMap((e, i) => ((e.id as number) > kept.upTo ? view.contributions[i] : []));
 				const tail = serializeTranscript(since as AnyMsg[], 60_000);
 				const note = tail ? `${kept.note}\n\n## Since this note was written (transcript)\n\n${tail}` : kept.note;
-				if (await this.placeReset(note)) this.keptNote = undefined;
-				else this.keptNote = { note, upTo };
-				return;
+				if (await this.placeReset(note)) {
+					this.keptNote = undefined;
+					return rolled();
+				}
+				this.keptNote = { note, upTo };
+				return { kind: "deferred" };
 			}
 			const transcript = serializeTranscript(view.messages as AnyMsg[]);
 			const answer = await this.models.completeSimple(
@@ -638,15 +682,22 @@ class DurableHandle implements WorkerHandle {
 				},
 				{ signal },
 			);
-			if (signal.aborted || this.disposed) return;
+			if (signal.aborted || this.disposed) return { kind: "skipped" };
 			const note = textOf(answer?.content).trim();
 			if (!note || answer?.stopReason === "error" || answer?.stopReason === "aborted") throw new Error(answer?.errorMessage || "empty handoff note");
 			// a run that started while the note was written must not be ended by the reset: keep the note
-			if (!(await this.placeReset(note))) this.keptNote = { note, upTo };
+			if (await this.placeReset(note)) return rolled();
+			this.keptNote = { note, upTo };
+			return { kind: "deferred" };
 		} catch (err) {
-			if (signal.aborted || this.disposed) return;
-			this.onEvent({ type: "notice", text: `rollover failed, keeping the current context: ${(err as Error).message}` });
-			this.d.notice?.(`orchestrator: rollover of ${this.opts.id} failed: ${(err as Error).message}`, "warning");
+			if (signal.aborted || this.disposed) return { kind: "skipped" };
+			const error = (err as Error).message;
+			this.onEvent({ type: "notice", text: `rollover failed, keeping the current context: ${error}` });
+			const next = failed(this.retry, error, now());
+			this.setRetry(next);
+			const text = manual ? undefined : failureNotice(next, `rollover of ${this.opts.id}`, `/orchestrator rollover ${this.opts.id}`, now());
+			if (text) this.d.notice?.(text, "warning");
+			return { kind: "failed", error };
 		} finally {
 			this.rolling = false;
 			this.rollAbort = undefined;

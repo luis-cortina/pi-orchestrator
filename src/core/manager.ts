@@ -64,6 +64,8 @@ export interface AutoRestoreSummary {
 	continuing: string[];
 	idle: string[];
 	failed: Array<{ id: string; error: string }>;
+	/** Interrupted workers waiting for a free worker slot (maxWorkers); restored as slots free up. */
+	queued?: string[];
 	/** One line for the human and the orchestrator inbox. */
 	text: string;
 }
@@ -90,6 +92,17 @@ interface Live {
 	queued: Sent[];
 	/** The near-rollover warning was shown for the current context (re-armed when usage drops). */
 	warned?: boolean;
+	/** Its session is being started (counts against maxWorkers like a running one). */
+	starting?: boolean;
+	/** Last sign of progress: model output, a tool call, a report, a delivered message, a settle (stuck detection). */
+	progressAt: number;
+	/** Tool calls in flight: a worker waiting on a long tool call is not stuck. */
+	tools: Set<string>;
+}
+
+/** Error thrown when a spawn (or a manual restore) would exceed maxWorkers. */
+export class CapacityError extends Error {
+	readonly code = "capacity";
 }
 
 export class Manager implements Orchestrator, PrObserverTarget {
@@ -106,6 +119,11 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	/** shutdown() started: no new restores; pending stagger pauses end now. */
 	private closing = false;
 	private wakeSleepers = new Set<() => void>();
+	/** Spawns that passed the capacity check and have not started their session yet. */
+	private reserved = 0;
+	/** Spawns and manual restores in progress: shutdown waits for them, so none is left running untracked. */
+	private inflight = new Set<Promise<unknown>>();
+	private stuckTimer: ReturnType<typeof setInterval> | undefined;
 
 	private readonly d: ManagerDeps;
 
@@ -130,7 +148,9 @@ export class Manager implements Orchestrator, PrObserverTarget {
 
 	setActive(on: boolean): void {
 		this.active = on;
+		this.watchStuck(on);
 		this.emit({ type: "sessions" });
+		if (on) this.drainRestoreQueue();
 	}
 
 	list(opts?: { includeTerminated?: boolean }): SessionRecord[] {
@@ -200,12 +220,67 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		if (!this.d.registry.isOwner()) this.claim();
 	}
 
-	/** Does this process run any worker session right now? */
+	/** Does this process run (or start) any worker session right now? */
 	hasRunningWorkers(): boolean {
-		return [...this.workers.values()].some((w) => w.handle);
+		return this.occupied() > 0;
+	}
+
+	/** Most workers running at once (setting maxWorkers). */
+	get maxWorkers(): number {
+		return this.d.registry.settings.maxWorkers ?? 4;
+	}
+
+	/** Worker slots in use: running sessions, sessions starting, restores in progress and reserved spawns. */
+	occupied(): number {
+		const ids = new Set(this.restoringIds);
+		for (const [id, w] of this.workers) if (w.handle || w.starting) ids.add(id);
+		return ids.size + this.reserved;
+	}
+
+	private checkCapacity(what: string): void {
+		const max = this.maxWorkers;
+		if (this.occupied() >= max)
+			throw new CapacityError(
+				`cannot ${what}: ${max} worker${max === 1 ? "" : "s"} already running (maxWorkers ${max}). Kill a finished worker or wait for one to free a slot, or raise the limit with /orchestrator config maxWorkers <n>`,
+			);
+	}
+
+	/** Change the worker cap (persisted with the registry); a higher cap starts queued restores. */
+	setMaxWorkers(n: number): void {
+		if (!Number.isInteger(n) || n < 1) throw new Error("maxWorkers must be a whole number of at least 1");
+		this.ensureOwner();
+		this.d.registry.setSettings({ maxWorkers: n });
+		this.drainRestoreQueue();
+	}
+
+	/** Change the stuck-detection time in minutes, 0 = off (persisted with the registry). */
+	setStuckAfter(minutes: number): void {
+		if (!Number.isFinite(minutes) || minutes < 0) throw new Error("stuckAfter must be a number of minutes (0 turns it off)");
+		this.ensureOwner();
+		this.d.registry.setSettings({ stuckAfter: minutes });
+		if (this.active) this.watchStuck(true);
 	}
 
 	async spawn(opts: SpawnOptions): Promise<SessionRecord> {
+		this.checkCapacity("spawn a worker");
+		this.reserved++;
+		let reserved = true;
+		const release = () => {
+			if (reserved) this.reserved--;
+			reserved = false;
+		};
+		const run = this.spawnReserved(opts, release).finally(release);
+		this.track(run);
+		return run;
+	}
+
+	/** Shutdown waits for `p` (a spawn or manual restore), so a worker it starts is marked and stopped too. */
+	private track(p: Promise<unknown>): void {
+		const t = p.catch(() => {}).finally(() => this.inflight.delete(t));
+		this.inflight.add(t);
+	}
+
+	private async spawnReserved(opts: SpawnOptions, release: () => void): Promise<SessionRecord> {
 		const name = validateName(opts.name);
 		if (!opts.prompt?.trim()) throw new Error("prompt is required");
 		for (const [key, v] of [["branch", opts.branch], ["base", opts.base]] as const)
@@ -243,8 +318,11 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			runtime,
 		});
 		try {
+			release(); // the starting session holds the slot from here on (startSession marks it synchronously)
 			await this.startSession(id);
 		} catch (err) {
+			// another pi process owns the repository now and tracks this worker: leave its worktree alone
+			if (!reg.isOwner()) throw err;
 			// roll back: the session never ran, so the worktree is clean and a new branch has no work
 			const kept = await this.keepReason(reg.get(id)!);
 			if (!kept) {
@@ -284,11 +362,15 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		const r = this.mustGet(id);
 		if (note.length > REPORT_NOTE_MAX) throw new Error(`note must be ${REPORT_NOTE_MAX} characters or fewer (got ${note.length})`);
 		const live = this.workers.get(id);
-		if (live) live.reported = true;
+		if (live) {
+			live.reported = true;
+			live.progressAt = Date.now();
+		}
 		const sticky = kind === "needs_input" || kind === "stuck";
 		this.d.registry.update(id, {
 			lastReport: { kind, note, at: Date.now() },
 			lastActivityAt: Date.now(),
+			stuck: undefined,
 			...(sticky ? { activity: "waiting_input" as const } : {}),
 		});
 		this.d.inbox.add({ kind, from: id, name: r.name, text: note, trigger: kind !== "checkpoint" });
@@ -336,12 +418,13 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		if (this.workers.get(id)?.handle) throw new Error(`${id} is already running`);
 		if (this.restoringIds.has(id)) throw new Error(`${id} is already being restored`);
 		this.ensureOwner();
+		this.checkCapacity(`restore ${id}`);
 		this.restoringIds.add(id);
-		try {
-			return await this.restoreByHand(r);
-		} finally {
+		const run = this.restoreByHand(r).finally(() => {
 			this.restoringIds.delete(id);
-		}
+		});
+		this.track(run);
+		return run;
 	}
 
 	private async restoreByHand(r: SessionRecord): Promise<SessionRecord> {
@@ -387,19 +470,46 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		if (this.restoring) return this.restoring;
 		const reg = this.d.registry;
 		if (this.closing || !reg.isOwner()) return Promise.resolve(undefined);
-		// autoRestore off still restores what the orchestrator's own chat switch stopped
-		const wanted = (i: InterruptedState) => reg.settings.autoRestore || i.reason === OWN_SWITCH;
-		const jobs = reg
-			.live()
-			.filter((r) => r.interrupted && wanted(r.interrupted) && !r.restoreError && !this.workers.get(r.id)?.handle && !this.restoringIds.has(r.id))
-			.map((r) => ({ id: r.id, intr: r.interrupted as InterruptedState }));
+		// at most maxWorkers run at once: the rest wait (their interruption marker is the queue) and are
+		// restored, in dashboard order, as slots free up
+		const all = this.restoreQueue();
+		const free = Math.max(0, this.maxWorkers - this.occupied());
+		const jobs = all.slice(0, free).map((r) => ({ id: r.id, intr: r.interrupted as InterruptedState }));
+		const queued = all.slice(free).map((r) => r.id);
 		if (!jobs.length) return Promise.resolve(undefined);
 		for (const j of jobs) this.restoringIds.add(j.id);
-		const run = this.runRestores(jobs).finally(() => {
+		const run = this.runRestores(jobs, queued).finally(() => {
 			this.restoring = undefined;
+			this.drainRestoreQueue();
 		});
 		this.restoring = run;
 		return run;
+	}
+
+	/** Interrupted workers an automatic restore would bring back, in a stable order (dashboard slot, then id). */
+	private restoreQueue(): SessionRecord[] {
+		const reg = this.d.registry;
+		// autoRestore off still restores what the orchestrator's own chat switch stopped
+		const wanted = (i: InterruptedState) => reg.settings.autoRestore || i.reason === OWN_SWITCH;
+		return reg
+			.live()
+			.filter((r) => r.interrupted && wanted(r.interrupted) && !r.restoreError && !this.workers.get(r.id)?.handle && !this.restoringIds.has(r.id))
+			.sort((a, b) => a.index - b.index || a.id.localeCompare(b.id, undefined, { numeric: true }));
+	}
+
+	/**
+	 * A worker slot may have freed up (a worker stopped, a restore pass ended, the cap was raised): start
+	 * the next queued restores. Only while the mode is on, outside a pass and a shutdown.
+	 */
+	private drainRestoreQueue(): void {
+		if (!this.active || this.closing || this.restoring) return;
+		setTimeout(() => {
+			if (!this.active || this.closing || this.restoring || !this.restoreQueue().length || this.occupied() >= this.maxWorkers) return;
+			this.autoRestore().then(
+				(summary) => summary && this.d.notice?.(summary.text, summary.failed.length ? "warning" : "info"),
+				(err: Error) => this.d.notice?.(`orchestrator: auto-restore failed: ${err.message}`, "error"),
+			);
+		}, 0).unref?.();
 	}
 
 	/**
@@ -417,8 +527,11 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			!r.interrupted.held &&
 			(this.d.registry.settings.autoRestore || r.interrupted.reason === OWN_SWITCH) &&
 			!this.closing
-		)
-			return "run";
+		) {
+			// it resumes only if the restore will get it a worker slot now; a queued one is held and continued later
+			const rank = this.restoreQueue().findIndex((x) => x.id === r.id);
+			return rank !== -1 && rank < this.maxWorkers - this.occupied() ? "run" : "hold";
+		}
 		return "hold";
 	}
 
@@ -523,10 +636,13 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	 */
 	async shutdown(reason = "quit"): Promise<void> {
 		this.closing = true;
+		this.watchStuck(false);
 		// our own session switch: the workers come back in the new chat whatever autoRestore says
 		if (this.ownSwitch) reason = OWN_SWITCH;
 		for (const wake of this.wakeSleepers) wake();
 		await this.restoring?.catch(() => {});
+		// a spawn or restore still starting its session: wait for it, so its worker is marked and stopped below
+		await Promise.all([...this.inflight]);
 		const reg = this.d.registry;
 		const at = Date.now();
 		for (const [id, live] of this.workers) {
@@ -593,6 +709,84 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		return this.d.durableHost;
 	}
 
+	/** `/orchestrator rollover <id>`: roll a durable worker's context over now (manual retry of a failing rollover). */
+	async rolloverWorker(id: string): Promise<string> {
+		const r = this.mustGet(id);
+		this.ensureOwner();
+		const handle = this.workers.get(id)?.handle;
+		if (!handle) throw new Error(`${id} is not running; restore it with orch_restore first`);
+		if (!handle.rolloverNow) throw new Error(`${id} runs on the ${r.runtime ?? "classic"} runtime: pi compacts it, there is no rollover`);
+		return handle.rolloverNow();
+	}
+
+	// ---- stuck / idle detection ---------------------------------------------------------------
+
+	/** Run checkStuck periodically while the mode is on (a fraction of stuckAfter, at most every 30 s). */
+	private watchStuck(on: boolean): void {
+		if (this.stuckTimer) clearInterval(this.stuckTimer);
+		this.stuckTimer = undefined;
+		const after = this.stuckAfterMs();
+		if (!on || !after) return;
+		this.stuckTimer = setInterval(() => this.checkStuck(), Math.max(1000, Math.min(30_000, after / 4)));
+		this.stuckTimer.unref?.();
+	}
+
+	private stuckAfterMs(): number {
+		return Math.max(0, (this.d.registry.settings.stuckAfter ?? 10) * 60_000);
+	}
+
+	/** Progress bookkeeping for stuck detection: model output and tool calls end a "no progress" episode. */
+	private trackProgress(id: string, r: SessionRecord, live: Live, e: WorkerEvent): void {
+		if (e.type === "tool_start") live.tools.add(e.id);
+		else if (e.type === "tool_end") live.tools.delete(e.id);
+		else if (e.type === "settled") live.tools.clear();
+		const progress = e.type === "assistant" || e.type === "tool_start" || e.type === "tool_end" || e.type === "rollover";
+		if (progress || e.type === "user" || e.type === "run_start" || e.type === "settled") live.progressAt = Date.now();
+		if (progress && r.stuck?.reason === "no_progress") this.d.registry.update(id, { stuck: undefined });
+	}
+
+	/**
+	 * Stuck / idle detection (AO-style): a running worker with no progress for stuckAfter (a tool call in
+	 * flight does not count as stalled), or an idle one that has not reported done / needs_input since it
+	 * was last given work, gets one nudge asking for a status report. If the episode is still open
+	 * stuckAfter later, it is flagged stuck (dashboard) and the orchestrator gets one stuck report.
+	 * Only the owning process checks.
+	 */
+	checkStuck(now = Date.now()): void {
+		const after = this.stuckAfterMs();
+		if (!after || this.closing || !this.d.registry.isOwner()) return;
+		for (const r of this.d.registry.live()) {
+			const live = this.workers.get(r.id);
+			if (r.kind !== "worker" || !live?.handle) continue;
+			const reason = stallReason(r, live, now, after);
+			if (!reason) continue;
+			if (!r.stuck) {
+				if (!this.canNudge(r.id)) continue;
+				this.d.registry.update(r.id, { stuck: { reason, nudgedAt: now } });
+				const minutes = Math.round(after / 60_000);
+				this.nudge(
+					r.id,
+					reason === "no_progress"
+						? `You have shown no progress for ${minutes} minutes. Report your status now with orch_report: checkpoint if you are still progressing, needs_input or stuck if you are blocked, done if the task is complete.`
+						: `You went idle without reporting done or needs_input. Report your status now with orch_report: done if the task is complete, needs_input or stuck if you are blocked, otherwise continue the task.`,
+				);
+			} else if (!r.stuck.flaggedAt && now - r.stuck.nudgedAt >= after) {
+				this.d.registry.update(r.id, { stuck: { ...r.stuck, reason, flaggedAt: now } });
+				const what =
+					reason === "no_progress"
+						? `no progress (no output, tool call or report) for ${Math.round((now - live.progressAt) / 60_000)} minutes`
+						: "idle without reporting done or needs_input";
+				this.d.inbox.add({
+					kind: "stuck",
+					from: r.id,
+					name: r.name,
+					text: `[stuck detection] ${what}, and no status report after a nudge ${Math.round((now - r.stuck.nudgedAt) / 60_000)} minutes ago. Check it with orch_get; orch_send it instructions or orch_kill it.`,
+					trigger: true,
+				});
+			}
+		}
+	}
+
 	// ---- PR feedback loop (PrObserverTarget) ----------------------------------------------------
 
 	isOwner(): boolean {
@@ -628,10 +822,10 @@ export class Manager implements Orchestrator, PrObserverTarget {
 
 	// ---- internals ----------------------------------------------------------------------------
 
-	private async runRestores(jobs: Array<{ id: string; intr: InterruptedState }>): Promise<AutoRestoreSummary | undefined> {
+	private async runRestores(jobs: Array<{ id: string; intr: InterruptedState }>, queued: string[] = []): Promise<AutoRestoreSummary | undefined> {
 		const reg = this.d.registry;
 		const latest = jobs.reduce((a, b) => (b.intr.at > a.intr.at ? b : a));
-		const summary: AutoRestoreSummary = { cause: interruptionCause(latest.intr.reason), continuing: [], idle: [], failed: [], text: "" };
+		const summary: AutoRestoreSummary = { cause: interruptionCause(latest.intr.reason), continuing: [], idle: [], failed: [], queued, text: "" };
 		const stagger = this.d.restoreStaggerMs ?? 1000;
 		let next = 0;
 		const lane = async () => {
@@ -676,6 +870,8 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		}
 		if (summary.failed.length)
 			parts.push(`failed to restore ${summary.failed.map((f) => `${f.id} (${f.error})`).join(", ")}; it stays exited, orch_restore retries`);
+		if (queued.length)
+			parts.push(`${queued.join(", ")} wait${queued.length === 1 ? "s" : ""} for a free worker slot (maxWorkers ${this.maxWorkers}) and come${queued.length === 1 ? "s" : ""} back as slots free up`);
 		summary.text = parts.join("; ");
 		// one entry for the whole pass; it only starts an orchestrator turn when something needs a decision
 		this.d.inbox.add({ kind: "notice", from: this.orchestratorId, name: "orchestrator", text: summary.text, trigger: summary.failed.length > 0 });
@@ -790,7 +986,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	private async startSession(id: string): Promise<void> {
 		const r = this.mustGet(id);
 		const reg = this.d.registry;
-		const live: Live = { transcript: new Transcript(), reported: false, outbox: [], queued: [] };
+		const live: Live = { transcript: new Transcript(), reported: false, outbox: [], queued: [], starting: true, progressAt: Date.now(), tools: new Set() };
 		this.workers.set(id, live);
 		try {
 			const handle = await this.hostFor(r.runtime).start(
@@ -811,9 +1007,17 @@ export class Manager implements Orchestrator, PrObserverTarget {
 					sessionDir: reg.sessionsDir,
 					sessionFile: r.sessionFile,
 					conversationId: r.durableConversationId,
+					rolloverRetry: r.rolloverRetry,
 				},
 				(e) => this.onWorkerEvent(id, e),
 			);
+			if (!reg.isOwner()) {
+				// the repository was released or taken over while the session started (e.g. /orchestrator off,
+				// then another pi): this process must not run a worker it no longer tracks
+				await Promise.race([handle.abort().catch(() => {}), new Promise((res) => setTimeout(res, 3000))]);
+				handle.dispose();
+				throw new Error("this pi process no longer owns the repository; the worker was stopped");
+			}
 			live.handle = handle;
 			for (const e of handle.history) live.transcript.apply(e, r.lastActivityAt);
 			// close tool calls the reopened session never got a result for (an interrupted turn)
@@ -828,6 +1032,10 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			live.transcript.apply({ type: "error", message: `failed to start: ${(err as Error).message}` });
 			reg.update(id, { activity: "exited" });
 			throw err;
+		} finally {
+			live.starting = false;
+			live.progressAt = Date.now();
+			if (!live.handle) this.drainRestoreQueue();
 		}
 	}
 
@@ -842,8 +1050,10 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		if (!(opts?.detach && handle.durable))
 			await Promise.race([handle.abort().catch(() => {}), new Promise((res) => setTimeout(res, 3000))]);
 		handle.dispose();
+		live.tools.clear();
 		const r = this.get(id);
 		if (r && !r.terminated) this.d.registry.update(id, { activity: "exited", lastActivityAt: Date.now() });
+		this.drainRestoreQueue(); // a worker slot is free
 	}
 
 	/** Deliver text to a worker: start a turn if idle, queue as a follow-up if busy. */
@@ -857,7 +1067,12 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		// a system (PR feedback) nudge never replaces who started the work it is queued behind
 		if (source === "system") live.source ??= "system";
 		else if (live.source !== "orchestrator") live.source = source;
-		this.d.registry.update(id, { activity: "active", lastActivityAt: Date.now() });
+		const now = Date.now();
+		live.progressAt = now;
+		// new work from the orchestrator or a peer: a new stuck episode, and a done / needs_input report is due
+		const work = source === "orchestrator" || source === "peer" ? { workAt: now } : {};
+		const unstuck = source !== "system" ? { stuck: undefined } : {};
+		this.d.registry.update(id, { activity: "active", lastActivityAt: now, ...work, ...unstuck });
 		live.outbox.push({ wire: text, msg });
 		if (live.outbox.length > OUTBOX_MAX) live.outbox.splice(0, live.outbox.length - OUTBOX_MAX);
 		live.handle.send(text);
@@ -881,10 +1096,15 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			this.setQueued(id, live, [...e.steering, ...e.followUp].map((wire) => takeSent(pool, wire) ?? { wire, msg: userMsg(wire) }));
 			return;
 		}
+		if (e.type === "rollover_retry") {
+			reg.update(id, { rolloverRetry: e.state });
+			return;
+		}
 		if (e.type === "user") {
 			const i = live.outbox.findIndex((s) => s.wire === e.text);
 			if (i !== -1) live.outbox.splice(i, 1);
 		}
+		this.trackProgress(id, r, live, e);
 		if (live.transcript.apply(e)) {
 			this.emit({ type: "transcript", id });
 			const finished = e.type !== "assistant" || e.done;
@@ -927,6 +1147,23 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			}
 		}
 	}
+}
+
+/** Why a worker counts as stalled now (see Manager.checkStuck), or undefined. */
+function stallReason(r: SessionRecord, live: Live, now: number, after: number): "no_progress" | "idle_unreported" | undefined {
+	if (r.terminated) return undefined;
+	if (r.activity === "active") {
+		// waiting on a tool call (a long build, a test run) is not being stuck
+		if (live.tools.size || now - live.progressAt < after) return undefined;
+		// an open idle episode whose nudge turn is running stays what it was
+		return r.stuck?.reason ?? "no_progress";
+	}
+	if (r.activity === "idle" && r.workAt !== undefined) {
+		const settled = r.lastReport && (r.lastReport.kind === "done" || r.lastReport.kind === "needs_input") && r.lastReport.at >= r.workAt;
+		if (settled || now - live.progressAt < after) return undefined;
+		return "idle_unreported";
+	}
+	return undefined;
 }
 
 /** Does the worker have a session to resume (a durable conversation, or a classic session file on disk)? */

@@ -309,6 +309,7 @@ test("restores run at most N at a time", async () => {
 	const h = await harness();
 	try {
 		h.m.claim();
+		h.m.setMaxWorkers(10);
 		const ids: string[] = [];
 		for (let i = 0; i < 5; i++) ids.push((await h.m.spawn({ name: `w${i}`, prompt: "t" })).id);
 		await h.m.shutdown("reload");

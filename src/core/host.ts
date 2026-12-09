@@ -3,6 +3,7 @@
  * tests use a scripted fake and a subprocess (`pi --mode rpc`) host could replace the SDK one.
  */
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { RetryState } from "../types.ts";
 
 /** Normalized worker session events (never transcript scraping). */
 export type WorkerEvent =
@@ -22,7 +23,9 @@ export type WorkerEvent =
 	/** The worker's context was rolled over to a handoff note (durable runtime); old entries are kept. */
 	| { type: "rollover"; count: number; note: string }
 	/** Context window use after the latest model answer. */
-	| { type: "context"; tokens: number; window: number };
+	| { type: "context"; tokens: number; window: number }
+	/** Durable runtime: the rollover backoff changed (undefined = no failures); the manager persists it. */
+	| { type: "rollover_retry"; state?: RetryState };
 
 export interface StartOptions {
 	id: string;
@@ -37,6 +40,8 @@ export interface StartOptions {
 	sessionFile?: string;
 	/** Durable runtime: reattach this conversation instead of creating a new one. */
 	conversationId?: number;
+	/** Durable runtime: rollover backoff carried over from the previous handle (see core/retry.ts). */
+	rolloverRetry?: RetryState;
 }
 
 export interface WorkerHandle {
@@ -58,6 +63,8 @@ export interface WorkerHandle {
 	clearQueue(): string[];
 	/** Durable runtime: messages held in memory during a rollover (not in the store), taken out. */
 	takeHeld?(): string[];
+	/** Durable runtime: roll the context over now (manual retry; resets the backoff). Resolves to what happened. */
+	rolloverNow?(): Promise<string>;
 	dispose(): void;
 	lastAssistantText(): string | undefined;
 }

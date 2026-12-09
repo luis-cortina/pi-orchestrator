@@ -372,10 +372,17 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					case "on":
 						if (!(await toLatest())) say(activate(ctx));
 						break;
-					case "rollover":
+					case "rollover": {
+						// `rollover <id>`: a durable worker, now (manual retry of a failing rollover)
+						if (rest[0]) {
+							say(await m.rolloverWorker(rest[0]));
+							break;
+						}
 						replaced = true;
-						say(await orchChat.rollover(ctx));
+						const said = await orchChat.rollover(ctx);
+						if (said) say(said);
 						break;
+					}
 					case "off":
 						say(m.active ? deactivate() : "orchestrator mode is already off");
 						break;

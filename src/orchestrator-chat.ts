@@ -20,6 +20,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 import type { Chat, ChatStore } from "./core/chats.ts";
 import { CONTEXT_WARN_POINTS as WARN_POINTS } from "./types.ts";
 import { rolloverThreshold } from "./core/durable-host.ts";
+import { failed, failureNotice, mayRetry } from "./core/retry.ts";
 import { handoffRequest, type Msg, ORCHESTRATOR_HANDOFF_SYSTEM, orchestratorHandoffMessage, serializeTranscript, textOf } from "./core/handoff.ts";
 
 export const HANDOFF_MESSAGE = "orchestrator-handoff";
@@ -44,6 +45,8 @@ export interface OrchestratorChatDeps {
 	ownSwitch?: (on: boolean) => void;
 	/** How often the deferred rollover checks for idle (ms). */
 	pollMs?: number;
+	/** Clock for the rollover backoff (tests). */
+	now?: () => number;
 }
 
 // biome-ignore lint: pi session entries are a wide union
@@ -69,6 +72,8 @@ export class OrchestratorChat {
 	private timer: ReturnType<typeof setInterval> | undefined;
 	private warnedAt: number | undefined;
 	private writing = false;
+	/** The pending `/orchestrator rollover` was dispatched by this controller (not typed by the human). */
+	private dispatched = false;
 
 	constructor(deps: OrchestratorChatDeps) {
 		this.d = deps;
@@ -104,7 +109,9 @@ export class OrchestratorChat {
 		this.chat = chat;
 		const next = store.successor(chat.id);
 		if (chat.pending || (chat.closedAt && next && !existsSync(next.sessionFile))) {
-			// the handoff was written (or the new chat was never saved) but the rollover did not finish
+			// the handoff was written (or the new chat was never saved) but the rollover did not finish;
+			// one that keeps failing waits for its backoff (or a manual /orchestrator rollover)
+			if (!mayRetry(chat.retry, this.now())) return;
 			this.d.notice(`orchestrator: finishing the rollover of chat #${chat.id} that was interrupted`, "info");
 			this.schedule(ctx);
 			return;
@@ -140,12 +147,31 @@ export class OrchestratorChat {
 		}
 	}
 
+	private now(): number {
+		return (this.d.now ?? Date.now)();
+	}
+
+	/** A rollover attempt failed: back off; tell the human only when the state changes (unless `quiet`). */
+	private recordFailure(error: string, quiet = false): void {
+		const store = this.d.store();
+		const chat = this.chat;
+		if (!store || !chat) return;
+		const fresh = store.get(chat.id) ?? chat;
+		const next = failed(fresh.retry, error, this.now());
+		store.setRetry(chat.id, next);
+		this.chat = store.get(chat.id);
+		const text = quiet ? undefined : failureNotice(next, `the rollover of orchestrator chat #${chat.id}`, "/orchestrator rollover", this.now());
+		if (text) this.d.notice(text, "warning");
+	}
+
 	/** agent_settled: warn near the threshold; past it, write the handoff and roll over. */
 	async settled(ctx: ExtensionContext): Promise<void> {
 		if (!this.chat || !this.d.active() || this.writing) return;
+		// a rollover that keeps failing is retried with a backoff, not at every settle
+		const blocked = !mayRetry(this.chat.retry, this.now());
 		if (this.chat.pending) {
 			// a note is waiting (a rollover that failed, was cancelled or was not dispatched): try again
-			this.schedule(ctx);
+			if (!blocked) this.schedule(ctx);
 			return;
 		}
 		const usage = ctx.getContextUsage();
@@ -153,8 +179,13 @@ export class OrchestratorChat {
 		const at = this.d.rolloverAt();
 		const threshold = rolloverThreshold(usage.contextWindow, at, Number(process.env.PI_ORCHESTRATOR_ROLLOVER_TOKENS) || undefined);
 		if (usage.tokens >= threshold) {
-			const note = await this.writeHandoff(ctx, ctx.sessionManager.getBranch());
-			if (note) this.schedule(ctx);
+			if (blocked) return;
+			try {
+				await this.writeHandoff(ctx, ctx.sessionManager.getBranch());
+				this.schedule(ctx);
+			} catch (err) {
+				this.recordFailure(`could not write the handoff note: ${(err as Error).message}`);
+			}
 			return;
 		}
 		const percent = Math.round((usage.tokens / usage.contextWindow) * 100);
@@ -175,8 +206,13 @@ export class OrchestratorChat {
 	): Promise<{ compaction: { summary: string; firstKeptEntryId: string; tokensBefore: number } } | undefined> {
 		if (!this.chat || !this.d.active()) return undefined;
 		const pending = this.chat.pending;
-		const note = pending ? this.withSince(pending, this.chat.pendingUpTo, event.branchEntries) : await this.writeHandoff(ctx, event.branchEntries, event.signal);
-		if (!note) return undefined;
+		let note: string;
+		try {
+			note = pending ? this.withSince(pending, this.chat.pendingUpTo, event.branchEntries) : await this.writeHandoff(ctx, event.branchEntries, event.signal);
+		} catch (err) {
+			this.d.notice(`orchestrator: could not write the handoff note (${(err as Error).message}); the chat is compacted by pi instead`, "warning");
+			return undefined;
+		}
 		this.schedule(ctx);
 		return {
 			compaction: {
@@ -187,14 +223,16 @@ export class OrchestratorChat {
 		};
 	}
 
-	/** Write the note for the current chat and keep it as pending (step 1). */
-	private async writeHandoff(ctx: ExtensionContext, entries: readonly Entry[], signal?: AbortSignal): Promise<string | undefined> {
+	/** Write the note for the current chat and keep it as pending (step 1). Throws when it cannot. */
+	private async writeHandoff(ctx: ExtensionContext, entries: readonly Entry[], signal?: AbortSignal): Promise<string> {
 		const store = this.d.store();
 		const chat = this.chat;
-		if (!store || !chat || !ctx.model) return undefined;
+		if (!store || !chat) throw new Error("no orchestrator chat");
+		if (!ctx.model) throw new Error("no model selected");
 		this.writing = true;
 		try {
-			this.d.notice(`orchestrator: chat #${chat.id} is full; writing a handoff note for a new chat`, "info");
+			// said once, not again on every retry of a failing rollover
+			if (!chat.retry) this.d.notice(`orchestrator: chat #${chat.id} is full; writing a handoff note for a new chat`, "info");
 			const transcript = serializeTranscript(branchMessages(entries));
 			const msg = await ctx.modelRegistry.complete(
 				ctx.model,
@@ -214,9 +252,6 @@ export class OrchestratorChat {
 			store.setPending(chat.id, note, upTo);
 			this.chat = store.get(chat.id);
 			return note;
-		} catch (err) {
-			this.d.notice(`orchestrator: could not write the handoff note (${(err as Error).message}); the chat is compacted by pi instead`, "warning");
-			return undefined;
 		} finally {
 			this.writing = false;
 		}
@@ -258,9 +293,11 @@ export class OrchestratorChat {
 			}
 			this.stopTimer();
 			try {
+				this.dispatched = true;
 				this.d.pi.sendUserMessage(ROLLOVER_COMMAND, { expandPromptTemplates: true });
 			} catch (err) {
-				this.d.notice(`orchestrator: rollover failed to start: ${(err as Error).message}`, "error");
+				this.dispatched = false;
+				this.recordFailure(`it failed to start: ${(err as Error).message}`);
 			}
 		};
 		this.timer = setInterval(tick, this.d.pollMs ?? 250);
@@ -275,15 +312,33 @@ export class OrchestratorChat {
 	/**
 	 * `/orchestrator rollover`: start the new chat from the pending note (writing one first when called
 	 * by hand), or re-seed a new chat whose session file never reached the disk.
+	 *
+	 * Typed by the human it is a manual retry: the backoff starts over and a failure is thrown. Dispatched
+	 * by this controller, a failure only advances the backoff (one notice per change of state) and
+	 * resolves to undefined, so a rollover that keeps failing is not reported at every turn.
 	 */
-	async rollover(ctx: ExtensionCommandContext): Promise<string> {
+	async rollover(ctx: ExtensionCommandContext): Promise<string | undefined> {
+		const auto = this.dispatched;
+		this.dispatched = false;
 		const store = this.d.store();
 		if (!store || !this.d.active()) throw new Error("orchestrator mode is off");
 		const file = ctx.sessionManager.getSessionFile();
 		if (!file) throw new Error("this pi session is not saved (--no-session): there is no chat to roll over");
 		this.stopTimer();
 		const chat = store.ensure(file);
-		this.chat = chat;
+		if (!auto && chat.retry) store.setRetry(chat.id, undefined);
+		this.chat = store.get(chat.id) ?? chat;
+		try {
+			return await this.rollOverNow(ctx, store, this.chat);
+		} catch (err) {
+			// a manual retry reports its own error (thrown); its failure still starts a new backoff
+			this.recordFailure((err as Error).message, !auto);
+			if (auto) return undefined;
+			throw err;
+		}
+	}
+
+	private async rollOverNow(ctx: ExtensionCommandContext, store: ChatStore, chat: Chat): Promise<string> {
 		const next = store.successor(chat.id);
 		if (chat.closedAt && next) {
 			if (existsSync(next.sessionFile)) {
@@ -296,7 +351,6 @@ export class OrchestratorChat {
 		}
 		const branch = ctx.sessionManager.getBranch();
 		const written = chat.pending ?? (await this.writeHandoff(ctx, branch));
-		if (!written) throw new Error("no handoff note: rollover cancelled");
 		const fresh = store.get(chat.id) ?? chat;
 		const note = this.withSince(written, fresh.pendingUpTo, ctx.sessionManager.getBranch());
 		let created: Chat | undefined;
