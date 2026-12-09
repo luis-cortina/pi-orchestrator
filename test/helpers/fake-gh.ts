@@ -1,4 +1,4 @@
-import type { FailedCheck, GhCheck, GhClient, GhPr, GhReviewThread, MergeMethod, ReviewFeedback } from "../../src/core/gh.ts";
+import type { FailedCheck, GhCheck, GhClient, GhIssue, GhOpenPr, GhPr, GhReviewThread, IssueFilter, MergeMethod, ReviewFeedback } from "../../src/core/gh.ts";
 import { GhError } from "../../src/core/gh.ts";
 import type { PrObserver } from "../../src/core/pr-observer.ts";
 
@@ -46,6 +46,21 @@ export class FakeGh implements GhClient {
 		this.calls.push(`behind ${base}..${head}`);
 		if (this.error) throw this.error;
 		return this.behind[`${base}..${head}`] ?? 0;
+	}
+	/** Issue intake: open issues returned by listIssues (filtered by label like gh), open PRs by openPrs. */
+	issues: GhIssue[] = [];
+	openPrList: GhOpenPr[] = [];
+	issueFilters: Array<{ repo: string } & IssueFilter> = [];
+	async listIssues(_cwd: string, repo: string, filter: IssueFilter): Promise<GhIssue[]> {
+		this.calls.push(`issues ${repo}`);
+		this.issueFilters.push({ repo, ...filter });
+		if (this.error) throw this.error;
+		return structuredClone(this.issues.filter((i) => !filter.label || (i.labels ?? []).some((l) => l.name === filter.label)));
+	}
+	async openPrs(_cwd: string, repo: string): Promise<GhOpenPr[]> {
+		this.calls.push(`openPrs ${repo}`);
+		if (this.error) throw this.error;
+		return structuredClone(this.openPrList);
 	}
 	async reviewFeedback(_cwd: string, pr: { number: number; url: string }): Promise<ReviewFeedback> {
 		this.calls.push(`reviews ${pr.number}`);

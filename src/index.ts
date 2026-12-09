@@ -27,9 +27,15 @@ import { orchestratorPrompt } from "./core/prompts.ts";
 import { Registry } from "./core/registry.ts";
 import { formatTable, ORCHESTRATOR_TOOL_NAMES, orchestratorTools, workerTools } from "./core/tools.ts";
 import type { WorkerRuntime } from "./types.ts";
+import type { NotifySettings } from "./core/escalation.ts";
+import type { IntakeSettings } from "./core/intake.ts";
 import { hasGitHubOrigin, repoRoot } from "./core/worktree.ts";
 import { HANDOFF_MESSAGE, OrchestratorChat } from "./orchestrator-chat.ts";
 import { historyTool } from "./history-tool.ts";
+import { DEFAULT_NOTIFY, Escalator, holdReadyForAutoMerge } from "./core/escalation.ts";
+import { DEFAULT_INTAKE, DEFAULT_INTAKE_MAX, IntakeObserver, INTAKE_MAX_LIMIT, INTAKE_POLL_MS, intakeTool, resolveOriginRepo } from "./core/intake.ts";
+import { execFile } from "node:child_process";
+import { git } from "./core/worktree.ts";
 import { mountUi } from "./ui/index.ts";
 
 const MODE_ENTRY = "orchestrator-mode";
@@ -125,6 +131,10 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 
 	for (const t of orchestratorTools(manager)) pi.registerTool({ ...t, defaultActive: false });
 	pi.registerTool({ ...historyTool(() => chatStore), defaultActive: false });
+	/** Issue intake (opt-in) and human escalation; created in session_start like the PR observer. */
+	let intake: IntakeObserver | undefined;
+	let stopEscalation: (() => void) | undefined;
+	pi.registerTool({ ...intakeTool(() => intake), defaultActive: false });
 	pi.registerTool({
 		...reviewTool(() => {
 			if (!reviewer) throw new Error(unavailable);
@@ -189,6 +199,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		m.setActive(true);
 		reviewer?.start();
 		prObserver?.start();
+		intake?.start();
 		startAutoRestore(m);
 		orchChat.attach(ctx);
 		const chat = orchChat.current;
@@ -200,6 +211,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		if (mode.savedTools) pi.setActiveTools(mode.savedTools);
 		mode = { active: false };
 		prObserver?.stop();
+		intake?.stop();
 		reviewer?.stop().catch(() => {}); // running reviews stay pending and start again with the mode
 		orchChat.clearActivation();
 		orchChat.detach();
@@ -216,6 +228,10 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		orchestratorIdle = true;
 		prObserver?.stop();
 		prObserver = undefined;
+		intake?.stop();
+		intake = undefined;
+		stopEscalation?.();
+		stopEscalation = undefined;
 		await reviewer?.stop().catch(() => {});
 		reviewer = undefined;
 		let m: Manager | undefined;
@@ -280,6 +296,52 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					else console.error(text);
 				},
 			});
+			// the configured URL (not `remote get-url`, which applies url.*.insteadOf rewrites)
+			// an ssh host alias (Host work / HostName github.com) is resolved with `ssh -G <alias>`
+			const sshHostname = (alias: string) =>
+				new Promise<string | undefined>((res) =>
+					execFile("ssh", ["-G", "--", alias], { timeout: 5000 }, (err, out) => res(err ? undefined : /^hostname (\S+)$/m.exec(String(out))?.[1])),
+				);
+			const originRepo = () =>
+				git(root, ["config", "--get", "remote.origin.url"]).then(
+					(url) => resolveOriginRepo(url, sshHostname),
+					() => undefined,
+				);
+			intake = new IntakeObserver({
+				gh,
+				intervalMs: Number(process.env.PI_ORCHESTRATOR_INTAKE_POLL_MS) || INTAKE_POLL_MS,
+				notice,
+				target: {
+					get active() {
+						return mgr.active;
+					},
+					repoRoot: root,
+					isOwner: () => mgr.isOwner(),
+					settings: () => registry.settings.intake ?? DEFAULT_INTAKE,
+					records: () => registry.all(),
+					spawn: (o) => mgr.spawn(o),
+					notifyOrchestrator: (e) => mgr.notifyOrchestrator(e),
+					originRepo,
+					unlinkIssue: (id) => {
+						if (!mgr.isOwner()) mgr.claim();
+						registry.update(id, { issue: undefined });
+					},
+				},
+			});
+			const esc = new Escalator({
+				dir: registry.dir,
+				repo: root,
+				cwd: root,
+				records: () => registry.all(),
+				isOwner: () => registry.isOwner(),
+				settings: () => registry.settings.notify ?? DEFAULT_NOTIFY,
+				holdReady: (r) => holdReadyForAutoMerge(r, !!registry.settings.autoMerge, (id) => mgr.isMerging(id)),
+				notice,
+			});
+			stopEscalation = registry.onChange(() => esc.schedule());
+			// after each observation (and so after a failed automatic merge of the previous poll), look again
+			prObserver.subscribe(() => esc.schedule());
+			esc.schedule();
 			const rv = new AutoReviewer({ target: mgr, host, idleMs: reviewIdleMs(process.env.PI_ORCHESTRATOR_REVIEW_IDLE_MS) });
 			reviewer = rv;
 			prObserver.subscribe((id) => rv.onObserved(id));
@@ -358,6 +420,10 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 		cancelDefault = undefined;
 		prObserver?.stop();
 		prObserver = undefined;
+		intake?.stop();
+		intake = undefined;
+		stopEscalation?.();
+		stopEscalation = undefined;
 		// a running review stays pending on disk and starts again in the next session
 		await reviewer?.stop().catch(() => {});
 		reviewer = undefined;
@@ -416,9 +482,9 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 
 	pi.registerCommand("orchestrator", {
 		description:
-			"Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover | merge <id> | default on|off",
+			"Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover | merge <id> | default on|off | intake [poll|retry <n>]",
 		getArgumentCompletions: (prefix) => {
-			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup", "config", "rollover", "merge", "default"];
+			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup", "config", "rollover", "merge", "default", "intake"];
 			const items = subs.filter((s) => s.startsWith(prefix.trim())).map((s) => ({ value: s, label: s }));
 			return items.length ? items : null;
 		},
@@ -520,7 +586,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					case "status":
 					case "list":
 						say(
-							`orchestrator ${m.active ? "on" : "off"} · ${m.orchestratorId} · ${prObserver?.status() ?? "PR tracking stopped"}\n${defaultLine()}\n${formatTable(m.list({ includeTerminated: rest[0] === "all" }))}`,
+							`orchestrator ${m.active ? "on" : "off"} · ${m.orchestratorId} · ${prObserver?.status() ?? "PR tracking stopped"} · ${intake?.status() ?? "issue intake off"}\n${defaultLine()}\n${formatTable(m.list({ includeTerminated: rest[0] === "all" }))}`,
 						);
 						break;
 					case "spawn": {
@@ -572,11 +638,30 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 						);
 						break;
 					}
+					case "intake": {
+						if (!intake) throw new Error("issue intake is not available");
+						if (rest[0] === "retry") {
+							say(intake.retry(Number(String(rest[1] ?? "").replace(/^#/, ""))));
+							break;
+						}
+						if (rest[0] === "poll") {
+							if (!m.active) throw new Error("turn orchestrator mode on first: intake runs only while it is on");
+							await intake.pollOnce({ force: true });
+						} else if (rest[0]) throw new Error("usage: /orchestrator intake [poll | retry <issue>]");
+						say(intake.report());
+						break;
+					}
 					case "config": {
 						const [key, value] = rest;
 						const st = m.registry.settings;
+						if (key === "intake" || key === "notify") {
+							if (!m.isOwner()) m.claim();
+							say(key === "intake" ? configIntake(m, rest.slice(1)) : configNotify(m, firstArg(firstArg(args)[1])[1]));
+							if (key === "intake" && m.active) intake?.pollOnce({ force: true }).catch(() => {});
+							break;
+						}
 						const usage =
-							"usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | autoMerge on|off | requireCi on|off | ciGrace <seconds> | autoReview on|off | reviewRounds <n>]";
+							"usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | autoMerge on|off | requireCi on|off | ciGrace <seconds> | intake on|off|label <name|none>|assignee <login|@me|*|none|any>|max <n> | notify on|off|command <cmd>|command off | autoReview on|off | reviewRounds <n>]";
 						if (!key) {
 							const review = reviewer ? `\nautoReview ${reviewer.enabled ? "on" : "off"}\nreviewRounds ${reviewer.rounds}` : "";
 							say(
@@ -636,4 +721,51 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 
 	// ---- UI MOUNT POINT (src/ui is owned by the UI worker) ----
 	mountUi(pi, facade);
+}
+
+// ---- issue intake / escalation settings (`/orchestrator config intake|notify ...`) ----
+
+function intakeLine(s: IntakeSettings | undefined): string {
+	const i = s ?? DEFAULT_INTAKE;
+	return `intake ${i.enabled ? "on" : "off"} (label ${i.label ? JSON.stringify(i.label) : "any"}, assignee ${i.assignee ?? "any"}, max ${i.max ?? DEFAULT_INTAKE_MAX} workers)`;
+}
+
+function notifyLine(s: NotifySettings | undefined): string {
+	const n = s ?? DEFAULT_NOTIFY;
+	return `notify ${n.enabled ? "on" : "off"}${n.command ? ` (command: ${n.command})` : ""}`;
+}
+
+/** `config intake on|off | label <name|none> | assignee <login|*|none|any> | max <n>` */
+export function configIntake(m: Pick<Manager, "registry">, args: string[]): string {
+	const cur = { ...DEFAULT_INTAKE, ...m.registry.settings.intake };
+	const [k, v] = args;
+	const usage = `usage: /orchestrator config intake on|off | label <name|none> | assignee <login|*|none|any> | max <1-${INTAKE_MAX_LIMIT}>`;
+	if (k === "on" || k === "off") cur.enabled = k === "on";
+	else if (k === "label" && v) cur.label = v === "none" ? undefined : v;
+	else if (k === "assignee" && v) cur.assignee = v === "any" ? undefined : v;
+	else if (k === "max" && v) {
+		const n = Number(v);
+		if (!Number.isInteger(n) || n < 1 || n > INTAKE_MAX_LIMIT) throw new Error(`intake max must be a whole number from 1 to ${INTAKE_MAX_LIMIT}`);
+		cur.max = n;
+	}
+	else if (!k) return intakeLine(cur);
+	else throw new Error(usage);
+	if (!cur.label && !cur.assignee) throw new Error("intake needs a label or an assignee to select issues (both are unset)");
+	if (!cur.label && (cur.assignee === "*" || cur.assignee?.toLowerCase() === "none"))
+		throw new Error(`assignee ${cur.assignee} without a label would select every ${cur.assignee === "*" ? "assigned" : "unassigned"} issue: set a label too`);
+	if ((cur.label ?? "").startsWith("-") || (cur.assignee ?? "").startsWith("-")) throw new Error("label and assignee must not start with \"-\"");
+	m.registry.setSettings({ intake: cur });
+	return intakeLine(cur);
+}
+
+/** `config notify on|off | command <cmd> | command off`; `rawRest` is the text after "notify". */
+export function configNotify(m: Pick<Manager, "registry">, rawRest: string): string {
+	const cur = { ...DEFAULT_NOTIFY, ...m.registry.settings.notify };
+	const [k, cmd] = firstArg(rawRest);
+	if (k === "on" || k === "off") cur.enabled = k === "on";
+	else if (k === "command" && cmd.trim()) cur.command = cmd.trim() === "off" ? undefined : cmd.trim();
+	else if (!k) return notifyLine(cur);
+	else throw new Error("usage: /orchestrator config notify on|off | command <shell command> | command off");
+	m.registry.setSettings({ notify: cur });
+	return notifyLine(cur);
 }

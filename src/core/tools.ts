@@ -15,6 +15,7 @@ export const ORCHESTRATOR_TOOL_NAMES = [
 	"orch_rename",
 	"orch_cleanup",
 	"orch_history",
+	"orch_intake",
 	"orch_review",
 	"orch_merge",
 ] as const;

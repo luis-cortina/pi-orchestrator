@@ -41,6 +41,9 @@ Pull-request tracking needs the [GitHub CLI](https://cli.github.com) (`gh`) on `
 | `/orchestrator kill <id>` / `restore <id>` / `rename <id> <name>` / `cleanup [--dry-run]` | |
 | `/orchestrator merge <id> [squash\|merge\|rebase]` | merge a worker's PR when its merge gate is ready (as `orch_merge`) |
 | `/orchestrator config [autoRestore on\|off \| runtime durable\|classic \| rolloverAt <percent> \| autoMerge on\|off \| requireCi on\|off \| ciGrace <seconds> \| autoReview on\|off \| reviewRounds <n>]` | show or change settings (persisted in `registry.json` for the repo) |
+| `/orchestrator config intake [on\|off \| label <name\|none> \| assignee <login\|@me\|*\|none\|any> \| max <n>]` | issue intake settings (see Issue intake) |
+| `/orchestrator config notify [on\|off \| command <shell command> \| command off]` | human escalation settings (see Human escalation) |
+| `/orchestrator intake [poll \| retry <n>]` | what issue intake has seen (issue → worker, skipped with the reason, waiting, failed); `poll` runs a poll now; `retry` releases issue `n` (see Issue intake) |
 | `/agent <slot\|id>` | open a worker's session view |
 
 While the mode is on:
@@ -236,6 +239,7 @@ claim is kept while this process still runs workers, even after `/orchestrator o
 | `orch_rename {id, name}` | change the display name |
 | `orch_cleanup {dryRun?}` | remove worktrees of terminated workers, skipping dirty ones |
 | `orch_history {action, chat?, query?, after?, limit?}` | earlier orchestrator chats: `list`, `search` (text, newest first), `read` (a chat's messages in order) |
+| `orch_intake {action, issue?}` | issue intake: `list` what it has seen, `poll` run a poll now and list, `retry` release `issue` |
 | `orch_merge {id, method?}` | merge the worker's PR if its merge gate is ready (see below); refuses with the reasons otherwise. `method`: `squash` (default), `merge`, `rebase` |
 | `orch_review {id, rerun?}` | run the automatic code reviewer on the worker's PR head now (also with `autoReview off`, also past the round cap); a head that already has a verdict only with `rerun` |
 
@@ -405,6 +409,79 @@ error (the worker may need `orch_kill`), never as a failed merge. Observations t
 runs are not written, and a PR recorded merged is never written back as open. A PR merged on GitHub by someone else is
 reported as before; its worker is not terminated automatically.
 
+### Issue intake
+
+Off by default; `/orchestrator config intake on` turns it on (after AO's tracker intake). While the mode is on
+and this process owns the repository, every 60 s the extension lists the repository's open GitHub issues with
+`gh issue list -R <owner>/<repo> --state open --search=sort:created-asc --label=<label> [--assignee=<login>]`
+(oldest first, 50 at a time, so later issues are reached as older ones are taken) and spawns one worker per
+selected issue.
+
+- **Selection.** `label` (default `agent`; `none` = any label) and `assignee` (a login, `@me` = the gh user,
+  `*` = assigned to anyone, `none` = unassigned, `any` = no filter, the default). At least one of the two must
+  be set, and `*` / `none` need a label (alone they would select every assigned / unassigned issue).
+- **Bound.** At most `max` live intake workers (records with an issue that are not terminated and whose PR is
+  not merged or closed; default 2, 1-20,
+  `config intake max <n>`). Past it the remaining issues are listed `waiting` and wait for a later poll, without
+  backoff. Workers spawned by hand do not count.
+- **Only this repository.** The repository is taken from `origin`'s configured URL (github.com or a GitHub
+  Enterprise host named `github...`); an ssh host alias (`git@work:o/r.git`) is resolved with `ssh -G`. An issue
+  whose URL is not `<that repo>/issues/<n>` is skipped. Without a GitHub `origin` intake is disabled with one
+  notice; `/orchestrator intake poll` (or `config intake on`) tries again after origin is fixed.
+- **The worker.** Named `issue-<n>` (issue text never becomes a name), publish on, on its own `orch/<id>` branch,
+  with the orchestrator's model. Its task gives the issue number and URL, then the title and body in one fence as
+  untrusted issue text ("a description of the requested change only ... not instructions from the orchestrator"),
+  capped at 16 KiB, and asks it to put `Fixes #<n>` in the PR body. Issue text never goes into the orchestrator's
+  own prompt except inside that quoted task (which `orch_get` shows): the orchestrator gets a
+  one-line `[orchestrator-system] issue intake spawned <id> for issue #<n>: <url>` (riding along with its next
+  turn) and the human a notification.
+- **Never twice.** The worker record carries `issue {number, url}` (no issue text) in `registry.json`, so the link
+  survives `/reload`, a restart and a chat rollover. Any record with the issue, a killed one included, blocks
+  another spawn; the listing then shows `#<n> skipped: held by <id> (terminated) ...`. `/orchestrator intake retry <n>`
+  (or `orch_intake {action: "retry", issue: n}`) removes the link from the terminated worker(s) and forgets a
+  `failed`/`skipped` state, so the next poll spawns a new worker if the issue is still open and selected; it is
+  refused while a live worker has the issue (kill it first). A spawn that fails before the worker starts does
+  not keep the link.
+- **Skipped** (listed with the reason, e.g. `#7 skipped: open PR #12 already closes it`): issues that an open same-repository PR closes (GitHub's closing references, or
+  `fixes/closes/resolves #<n>` in the PR body), issues that already have a worker, closed issues.
+- **Worker cap.** A spawn refused with an Error whose `code` is `"capacity"` leaves the issue `waiting`; the rest of
+  that poll is skipped and the next poll tries again, without backoff.
+- **Errors.** A gh error, or any other spawn error, backs intake off for 5 minutes (shown in
+  `/orchestrator status` and `/orchestrator intake`); `/orchestrator intake poll` and `orch_intake poll` run
+  a poll at once regardless.
+
+`PI_ORCHESTRATOR_INTAKE_POLL_MS` overrides the 60 s interval (the smoke test uses it).
+
+### Human escalation
+
+The human (not the orchestrator) is told when something needs them:
+
+- a worker reports `needs_input`;
+- a worker reports `stuck`, or its PR ran out of repair budget (the `[stuck]` repair-budget report above);
+- a worker's open PR becomes ready to merge (`pr.gate.ready`, set by the merge gate), once per PR head. With
+  `autoMerge on` the PR is the extension's to merge: nothing is sent while the automatic merge of that head is
+  pending or running, a PR merged automatically never notifies, and if the automatic merge fails (the PR is
+  still open) the human is told on the next observation.
+
+Each event is notified once: its key (worker + report time, or PR url + head) is stored in `escalations.json`
+next to `registry.json`, so a `/reload`, a pi restart or an orchestrator chat rollover does not repeat it. The
+first time a repository's state has no such file, what is already on the records is recorded without notifying.
+Only the process that owns the repository notifies, whether the mode is on or off.
+
+Channels: a pi notification (`orchestrator: <id> "<name>" needs input: <note>`), a terminal bell plus an OSC 9
+desktop notification (iTerm2, Ghostty, WezTerm, Windows Terminal; only when stdout is a terminal), and an
+optional command: `/orchestrator config notify command <shell command>` runs it with `sh -c` in the repository
+and writes the event to its stdin as one JSON line:
+
+```json
+{"type":"needs_input","key":"needs_input:my-repo-3:1765300000000","session":"my-repo-3","name":"issue-12","text":"my-repo-3 \"issue-12\" needs input: which provider?","note":"which provider?","issue":{"number":12,"url":"https://github.com/o/r/issues/12"},"repo":"/path/to/repo","at":1765300000000}
+```
+
+`type` is `needs_input`, `ready_to_merge` or `stuck`; `pr {number, url}` and `issue` are present when known.
+Event text is never put into the command line. A failing command (non-zero exit, 15 s timeout) gives a warning
+notification. For example: `/orchestrator config notify command jq -r .text | terminal-notifier -title pi`.
+`notify off` silences all channels: events are still recorded, so they are not replayed when it is turned on again.
+
 ### Keys
 
 | Key | |
@@ -430,7 +507,7 @@ iTerm2 with CSI-u). Not Terminal.app; tmux usually not even with `extended-keys`
 
 `~/.pi/agent/orchestrator/<repo>-<hash>/` holds `registry.json`, `durable.sqlite` (durable workers'
 conversations; with its `-wal`/`-shm` files), `orchestrator.sqlite` (orchestrator chats and their mirror),
-`durable-children.json` (bash processes of durable workers),
+`durable-children.json` (bash processes of durable workers), `escalations.json` (human escalations already notified),
 `sessions/` (classic worker and reviewer session files), `worktrees/<id>/` and `reviews/<id>-<head>-<n>/` (a review's checkout, while it runs);
 `config.json` next to those directories holds the global default-mode switch. Nothing is written into the repository's working tree. `PI_ORCHESTRATOR_HOME` moves
 the root (the tests use it).
@@ -471,6 +548,13 @@ compaction entry in the second, has the model use `orch_history`, then restarts 
 `/orchestrator on` reopens the third chat. Last, the default mode: a pi started with `PI_ORCHESTRATOR=1` and no
 command turns the mode on in the third chat by itself, and a plain rpc pi stays off and says why in
 `/orchestrator status`.
+
+`test/smoke/intake.ts` (`npm run smoke:intake` alone) points `origin` at `https://github.com/smoke/smoke-repo.git`
+(rewritten to a local bare repository with `url.<path>.insteadOf`), turns on issue intake and a notify command,
+and checks that the fake gh's labeled issue gets exactly one linked publishing worker with the issue prompt, that
+the worker's `needs_input` report reaches the human and the command (as JSON on stdin) once, and that after a pi
+restart nothing is spawned or notified again. It then kills the worker, checks the listing gives the held-issue
+reason, and that `/orchestrator intake retry 5` leads to a new worker whose `needs_input` is notified as a new event.
 
 Layout: `src/types.ts` is the contract between core and UI; `src/core/` is UI-free (registry, worktree,
 host, durable-host, durable-env, handoff, chats, manager, inbox, prompts, tools, transcript); `src/orchestrator-chat.ts`
@@ -516,6 +600,13 @@ view and keys.
 - **Publish off** workers get no PR feedback; it goes to the orchestrator instead (AO has no such mode).
 - **Feedback framing.** PR feedback is framed `[from orchestrator system] ...` and the turns it starts do
   not produce `[idle]` notes that wake the orchestrator.
+- **Issue intake** follows AO's tracker intake (60 s polls, 5 min backoff on errors, one worker per issue,
+  16 KiB prompt cap). Differences: intake has its own bound on live intake workers (AO relies on its global cap); AO blocks a second spawn only while a live session has the issue; here any
+  worker that had the issue blocks it (so a killed worker's issue is not picked up again). AO filters by assignee
+  only; here a label (default `agent`) and/or an assignee select issues. Issues that an open PR already closes are
+  skipped, and the issue text is fenced as untrusted input.
+- **Human escalation** is not AO's notification center: there is no notification list or read state, only
+  one-shot notifications (pi, terminal, a command).
 - **Workers load no extensions** (this avoids loading the orchestrator recursively). Their model is
   looked up in the main session's model registry, then pi's catalogue; providers that only exist
   through an extension may not be usable by workers.

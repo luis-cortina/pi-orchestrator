@@ -196,6 +196,11 @@ async function main(): Promise<number> {
 
 		const done = await rpc.waitFor((r) => isInbox(r) && /\[done\]/.test(inboxText(r)), TIMEOUT_MS, "a [done] report in the orchestrator session");
 		check("done report delivered to the orchestrator", true);
+		// The worker's report is written to registry.json before its inbox entry is sent, so read the registry
+		// now: by the time the orchestrator settles it may have messaged the worker, which may have reported
+		// again (lastReport is only the latest report).
+		const doneDir = readdirSync(home).find((d) => d.startsWith("smoke-repo-"));
+		const atDone = doneDir ? (JSON.parse(readFileSync(join(home, doneDir, "registry.json"), "utf8")).sessions?.[0] as Rec | undefined) : undefined;
 		console.log(`      ${inboxText(done).replace(/\n/g, "\n      ")}`);
 		await rpc.waitFor((r) => r.type === "agent_settled" && rpc.log.indexOf(r) > rpc.log.indexOf(done), TIMEOUT_MS, "orchestrator to settle after the report");
 
@@ -213,7 +218,16 @@ async function main(): Promise<number> {
 		check("exactly one worker in the registry", workers.length === 1, JSON.stringify(workers.map((w) => w.id)));
 		const w = workers[0] ?? {};
 		check("worker id / branch naming", w.id === "smoke-repo-1" && w.branch === "orch/smoke-repo-1", `${w.id} ${w.branch}`);
-		check("registry records the done report", w.lastReport?.kind === "done", JSON.stringify(w.lastReport));
+		const reportsSince = rpc.log
+			.filter((r) => isInbox(r) && rpc.log.indexOf(r) > rpc.log.indexOf(done))
+			.map((r) => inboxText(r).replace(/\s+/g, " ").slice(0, 300));
+		check(
+			"registry records the done report",
+			atDone?.lastReport?.kind === "done",
+			`at delivery: ${JSON.stringify(atDone?.lastReport)}; after the orchestrator settled: ${JSON.stringify(w.lastReport)}; inbox since: ${JSON.stringify(reportsSince)}`,
+		);
+		if (w.lastReport?.kind !== "done")
+			console.log(`      note: the worker reported again after done: ${JSON.stringify(w.lastReport)}; inbox since: ${JSON.stringify(reportsSince)}`);
 		// new workers run on the durable runtime by default: their conversation is in the SQLite store
 		check("worker runs on the durable runtime", w.runtime === "durable" && typeof w.durableConversationId === "number", `${w.runtime} ${w.durableConversationId}`);
 		check("worker conversation is in the store", storeText(join(home, keyDir!)).includes("add smoke file"));
