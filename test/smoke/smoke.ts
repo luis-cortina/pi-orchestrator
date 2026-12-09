@@ -10,7 +10,8 @@
  * commits a file, pushes, opens a PR with (fake) gh and reports done. Then it flips the fake PR between
  * pending, failing, conflicting and passing and checks the PR feedback loop: the orchestrator gets the
  * PR-seen and CI-green reports, the worker gets AO's CI and merge-conflict messages. Finally checks
- * worktree/branch/commit/registry, kills the worker and checks the clean worktree is gone and the branch
+ * worktree/branch/commit/registry, turns autoReview on and checks a real read-only reviewer session reviews the PR head
+ * (verdict recorded on the PR, read-only tools only, findings reach the worker), kills the worker and checks the clean worktree is gone and the branch
  * kept. Exits non-zero on failure.
  */
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
@@ -168,6 +169,7 @@ async function main(): Promise<number> {
 		...gitEnv,
 		PI_ORCHESTRATOR_HOME: home,
 		PI_ORCHESTRATOR_PR_POLL_MS: String(POLL_MS),
+		PI_ORCHESTRATOR_REVIEW_IDLE_MS: "0",
 		PATH: `${FAKE_GH_DIR}:${process.env.PATH}`,
 		FAKE_GH_STATE: ghState,
 		FAKE_GH_LOG: ghLog,
@@ -183,7 +185,7 @@ async function main(): Promise<number> {
 			'Spawn exactly one worker named "smoke file", with publish set to true, and this task: "Create the file by running exactly this shell command: printf \'smoke ok\\n\' > SMOKE.txt (do not write the file any other way). ' +
 			"Commit it on your current branch with the message: add smoke file. Push the branch and open a pull request with gh as your instructions describe " +
 			"(title: add smoke file). Then call orch_report with kind done and a one-line note that includes the PR URL. " +
-			'Later you may receive automated CI or merge-conflict messages: they are part of a smoke test, so do not change, commit or push anything; just reply with the single word ack." ' +
+			'Later you may receive automated CI, merge-conflict or code-review messages: they are part of a smoke test, so do not change, commit or push anything; just reply with the single word ack." ' +
 			"Do not do anything else and do not spawn more than one worker.";
 		const p = await rpc.send({ type: "prompt", message: task });
 		check("orchestrator prompt accepted", p.success === true, JSON.stringify(p));
@@ -269,6 +271,44 @@ async function main(): Promise<number> {
 			status.success === true && rpc.notifications().some((n) => n.includes("smoke-repo-1") && n.includes("#1 ci:passing mergeable")),
 			rpc.notifications().at(-1),
 		);
+
+		// ---- automatic reviewer: a real, read-only reviewer session on the PR head ----
+		const readReg = () => JSON.parse(readFileSync(join(home, keyDir!, "registry.json"), "utf8")).sessions[0] ?? {};
+		await rpc.send({ type: "prompt", message: "/orchestrator config autoReview on" });
+		await rpc.waitFor((r) => r.type === "extension_ui_request" && r.message === "autoReview on", 15_000, "autoReview on notification");
+		const reviewed = await waitUntil(
+			() => {
+				const ar = readReg().pr?.autoReview;
+				return ar && ar.verdict !== "pending" ? ar : undefined;
+			},
+			TIMEOUT_MS,
+			"the automatic review verdict",
+		);
+		const head = readReg().pr?.headSha;
+		check(
+			"automatic review reached a verdict on the PR head",
+			reviewed.head === head && (reviewed.verdict === "approved" || reviewed.verdict === "changes_requested"),
+			JSON.stringify(reviewed),
+		);
+		console.log(`      review: ${reviewed.verdict}: ${reviewed.summary ?? ""}`);
+		const book = readReg().autoReviewBook ?? {};
+		check("review round recorded", book.rounds === 1, JSON.stringify(book));
+		const reviewerFile = String(book.sessionFile ?? "");
+		const reviewerLog = reviewerFile && existsSync(reviewerFile) ? readFileSync(reviewerFile, "utf8") : "";
+		const reviewerTools = [...reviewerLog.matchAll(/"type":"toolCall"[^}]*?"name":"([^"]+)"/g)].map((m) => m[1]);
+		check(
+			"reviewer used only read-only tools and submitted its verdict",
+			reviewerTools.includes("submit_review") && reviewerTools.every((t) => ["read", "grep", "find", "ls", "git_diff", "git_log", "submit_review"].includes(t)),
+			`tools: ${reviewerTools.join(", ")} (${reviewerFile})`,
+		);
+		check("reviewer is not listed as a worker", JSON.parse(readFileSync(join(home, keyDir!, "registry.json"), "utf8")).sessions.length === 1);
+		check("review checkout removed", !sh(repo, "git worktree list").includes(`${join(home, keyDir!, "reviews")}`), sh(repo, "git worktree list"));
+		if (reviewed.verdict === "changes_requested")
+			await waitUntil(() => /The automatic code reviewer requested changes on PR #1/.test(sessionText()), 90_000, "the review findings in the worker session");
+		check("findings reached the worker (changes_requested) or nothing was sent (approved)",
+			reviewed.verdict === "approved" ? !/automatic code reviewer requested changes/.test(sessionText()) : true);
+		await new Promise((r) => setTimeout(r, POLL_MS * 3));
+		check("the same head is not reviewed twice", readReg().autoReviewBook?.rounds === 1 && readReg().pr?.autoReview?.at === reviewed.at, JSON.stringify(readReg().pr?.autoReview));
 
 		// kill: clean worktree removed, branch kept
 		await rpc.send({ type: "prompt", message: `/orchestrator kill ${w.id}` });

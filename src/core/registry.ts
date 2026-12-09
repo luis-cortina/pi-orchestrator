@@ -71,6 +71,10 @@ export interface OrchestratorSettings {
 	runtime: WorkerRuntime;
 	/** Context use (percent of the model's window) at which a chat rolls over to a handoff note (default 70). */
 	rolloverAt: number;
+	/** Review every new head of a worker's PR with the automatic reviewer (absent = off, like AO). */
+	autoReview?: boolean;
+	/** Automatic review rounds per PR before they stop (absent = 5). */
+	reviewRounds?: number;
 }
 
 export const DEFAULT_SETTINGS: OrchestratorSettings = { autoRestore: true, runtime: "durable", rolloverAt: 70 };

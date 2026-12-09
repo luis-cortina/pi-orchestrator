@@ -54,7 +54,16 @@ export function prText(theme: UiTheme, rec: SessionRecord): string {
 	const ci =
 		pr.ci === "passing" ? theme.fg("success", "✓") : pr.ci === "failing" ? theme.fg("error", "✗") : pr.ci === "pending" ? theme.fg("muted", "…") : "";
 	const conflict = pr.mergeable === "conflicting" ? theme.fg("warning", "⚠") : "";
-	return theme.fg("accent", `#${pr.number}`) + ci + conflict;
+	return theme.fg("accent", `#${pr.number}`) + ci + conflict + reviewMark(theme, pr.autoReview, pr.headSha);
+}
+
+/** Automatic review of the current head: " R…" running, " R✓" approved, " R✗" changes requested, " R!" failed; "" otherwise. */
+export function reviewMark(theme: UiTheme, ar: NonNullable<SessionRecord["pr"]>["autoReview"], head: string): string {
+	if (!ar || ar.head !== head) return "";
+	if (ar.verdict === "approved") return theme.fg("success", " R✓");
+	if (ar.verdict === "changes_requested") return theme.fg("warning", " R✗");
+	if (ar.verdict === "failed") return theme.fg("error", " R!");
+	return theme.fg("muted", " R…");
 }
 
 /**

@@ -14,6 +14,7 @@ export const ORCHESTRATOR_TOOL_NAMES = [
 	"orch_rename",
 	"orch_cleanup",
 	"orch_history",
+	"orch_review",
 ] as const;
 
 const REPORT_KINDS: ReportKind[] = ["checkpoint", "needs_input", "stuck", "done"];
@@ -41,6 +42,7 @@ export function prSummary(pr: SessionRecord["pr"]): string {
 	parts.push(pr.mergeable);
 	if (pr.behindBase) parts.push("behind");
 	if (pr.reviewDecision !== "none") parts.push(pr.reviewDecision);
+	if (pr.autoReview?.head === pr.headSha) parts.push(`review:${pr.autoReview.verdict}`);
 	return parts.join(" ");
 }
 

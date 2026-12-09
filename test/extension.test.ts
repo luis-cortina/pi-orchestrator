@@ -108,10 +108,15 @@ test("extension: /orchestrator config shows and changes autoRestore, runtime and
 			await cmd.handler(args, ctx);
 			return said.at(-1)!;
 		};
-		assert.equal(await run("config"), "autoRestore on\nruntime durable (new workers)\nrolloverAt 70%");
+		assert.equal(await run("config"), "autoRestore on\nruntime durable (new workers)\nrolloverAt 70%\nautoReview off\nreviewRounds 5");
 		assert.equal(await run("config runtime classic"), "runtime classic for new workers (existing workers keep theirs)");
 		assert.equal(await run("config rolloverAt 60%"), "rolloverAt 60%");
-		assert.equal(await run("config"), "autoRestore on\nruntime classic (new workers)\nrolloverAt 60%");
+		assert.equal(await run("config"), "autoRestore on\nruntime classic (new workers)\nrolloverAt 60%\nautoReview off\nreviewRounds 5");
+		assert.equal(await run("config autoReview on"), "autoReview on");
+		assert.equal(await run("config reviewRounds 3"), "reviewRounds 3");
+		assert.match(await run("config autoReview maybe"), /usage: \/orchestrator config/);
+		assert.match(await run("config reviewRounds 0"), /reviewRounds must be/);
+		assert.match(await run("config"), /autoReview on\nreviewRounds 3$/, "persisted settings, rejected values change nothing");
 		assert.match(await run("config runtime fast"), /usage: \/orchestrator config/);
 		assert.match(await run("config rolloverAt 99"), /rolloverAt must be/);
 		assert.match(await run("config"), /rolloverAt 60%/, "a rejected value changes nothing");

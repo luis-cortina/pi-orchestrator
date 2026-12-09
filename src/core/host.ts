@@ -37,6 +37,8 @@ export interface StartOptions {
 	sessionFile?: string;
 	/** Durable runtime: reattach this conversation instead of creating a new one. */
 	conversationId?: number;
+	/** Allowlist of the session's tools (built-in and custom) by name; absent = pi's defaults plus `tools`. */
+	toolNames?: string[];
 }
 
 export interface WorkerHandle {
@@ -134,6 +136,7 @@ export class SdkSessionHost implements SessionHost {
 			resourceLoader: loader,
 			sessionManager,
 			customTools: opts.tools,
+			...(opts.toolNames ? { tools: opts.toolNames } : {}),
 		});
 
 		const history: WorkerEvent[] = [];

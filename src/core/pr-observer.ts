@@ -154,6 +154,8 @@ export class PrObserver {
 	private nextDelay = 0;
 	/** In-flight tick, so tests (and stop) can await it. */
 	private inflight: Promise<void> | undefined;
+	/** Called with a worker id after each observation of its PR (the auto reviewer learns about new heads here). */
+	private observers = new Set<(id: string) => void>();
 
 	constructor(opts: PrObserverOptions) {
 		this.o = { intervalMs: POLL_MS, maxBackoffMs: MAX_BACKOFF_MS, behindBaseCompare: false, ...opts };
@@ -185,6 +187,12 @@ export class PrObserver {
 		this.gen++;
 		this.cancel?.();
 		this.cancel = undefined;
+	}
+
+	/** Subscribe to PR observations: `fn(workerId)` runs after the worker's PR was observed and persisted. */
+	subscribe(fn: (id: string) => void): () => void {
+		this.observers.add(fn);
+		return () => this.observers.delete(fn);
 	}
 
 	/** Wait for a poll in progress (tests). */
@@ -256,6 +264,12 @@ export class PrObserver {
 				await this.observe(r, pr);
 			} catch (err) {
 				if (err instanceof GhError) throw err;
+			} finally {
+				for (const fn of this.observers) {
+					try {
+						fn(r.id);
+					} catch {}
+				}
 			}
 		}
 	}
@@ -322,6 +336,8 @@ export class PrObserver {
 			}
 		} finally {
 			const patch: Pick<SessionRecord, "pr" | "prFeedback"> = {};
+			// fields others keep on the same PR (the auto reviewer's verdict, say) survive the observation
+			if (pr && r.pr?.url === pr.url) pr = { ...r.pr, ...pr };
 			if (pr && prKey(pr) !== prKey(r.pr)) patch.pr = pr;
 			if (JSON.stringify(fb) !== JSON.stringify(r.prFeedback ?? null)) patch.prFeedback = fb;
 			if (patch.pr || patch.prFeedback) t.updatePr(r.id, patch);
