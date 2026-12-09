@@ -445,6 +445,14 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					case "auto":
 						// the default at pi start: like `on`, but a failure leaves a plain pi with a quiet notice
 						if (m.active) break;
+						// the session was used as a plain pi meanwhile (e.g. `pi "<prompt>"`): leave it alone
+						if ((ctx.sessionManager.getEntries?.() ?? []).some((e: { type: string }) => e.type === "message")) {
+							const file = ctx.sessionManager.getSessionFile();
+							if (!(file && chatStore?.bySession(file))) {
+								defaultWhy = "this chat was already in use as a plain pi when the default came";
+								return;
+							}
+						}
 						try {
 							if (!(await toLatest())) say(activate(ctx));
 						} catch (err) {

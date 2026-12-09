@@ -243,6 +243,27 @@ test("extension: a fresh TUI start turns the mode on by itself (as /orchestrator
 	t.cleanup();
 });
 
+test("extension: a session used as a plain pi before the deferred command (pi \"<prompt>\") is left alone", async () => {
+	const t = tempRepo();
+	await withEnv(t, undefined, async () => {
+		const pi = fakePi();
+		orchestratorExtension(pi.api as never, { gh: new FakeGh() });
+		const o: Opts = { cwd: t.repo };
+		const { ctx, notes } = makeCtx(o);
+		await pi.emit("session_start", ctx, { reason: "startup" });
+		await tick();
+		assert.deepEqual(pi.sent, ["/orchestrator auto"]);
+		o.messages = true; // the initial prompt ran first
+		await pi.cmd("auto", ctx);
+		assert.ok(!isOn(pi.tools()));
+		assert.deepEqual(pi.entries, []);
+		await pi.cmd("status", ctx);
+		assert.match(notes.at(-1)!.text, /already in use as a plain pi/);
+		await pi.emit("session_shutdown", ctx, { reason: "quit" });
+	});
+	t.cleanup();
+});
+
 test("extension: the default continues the latest orchestrator chat", async () => {
 	const t = tempRepo();
 	await withEnv(t, undefined, async () => {
