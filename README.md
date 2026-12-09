@@ -34,7 +34,8 @@ Pull-request tracking needs the [GitHub CLI](https://cli.github.com) (`gh`) on `
 | `/orchestrator` | toggle the mode for this pi session (turning it on continues the latest orchestrator chat) |
 | `/orchestrator on` / `off` | switch it on / off (off restores the previous tool set; workers keep running) |
 | `/orchestrator rollover` | start a new orchestrator chat from a handoff note now (see Orchestrator chats) |
-| `/orchestrator status [all]` | table of workers (`all` includes terminated ones) |
+| `/orchestrator status [all]` | table of workers (`all` includes terminated ones), whether the default is on and why the mode is (not) on |
+| `/orchestrator default [on\|off]` | show or change whether the mode turns on when pi starts (global, see [Default mode](#default-mode)) |
 | `/orchestrator spawn "<name>" <prompt>` | spawn a worker yourself |
 | `/orchestrator send <id> <message>` | type to a worker (delivered unframed, like the session view) |
 | `/orchestrator kill <id>` / `restore <id>` / `rename <id> <name>` / `cleanup [--dry-run]` | |
@@ -50,6 +51,37 @@ While the mode is on:
 - worker reports and messages arrive in the main session as an "orchestrator inbox" message.
 
 The mode is per pi session and survives `/reload` and `pi -c`.
+
+### Default mode
+
+The orchestrator is pi's main mode: when pi starts interactively (the TUI) in a git repository with
+this extension loaded, the mode turns on by itself and continues the latest orchestrator chat for the
+repository, exactly as typing `/orchestrator on` would (same ownership claim, same auto-restore of
+workers). It runs as a command once pi is idle (only commands can switch sessions), so startup is not
+held up; any error leaves a plain pi with a notice.
+
+It does not turn on:
+
+- outside a git repository, or in non-interactive modes (`-p`, `--mode json|rpc`);
+- when another pi process runs the orchestrator for the repository (one quiet notice; this pi stays plain);
+- when pi opened a specific session (`-c`, `-r`, `--session`, `--fork`) that is not an orchestrator chat,
+  or a session that is not saved (`--no-session`);
+- when pi started with a prompt of its own (`pi "<prompt>"`, `pi @file`): decided from pi's command line
+  before anything runs, so the prompt always goes to a plain pi;
+- in a chat where you turned it off with `/orchestrator off` (that holds across `/reload` and `pi -c`);
+- on `/reload`, `/new`, `/resume` or `/fork`: only a pi start applies the default (an orchestrator chat
+  that had the mode on gets it back by itself, as before).
+
+Off switches:
+
+| | |
+|---|---|
+| `/orchestrator off` | this chat only (recorded in the session) |
+| `/orchestrator default off` / `on` | every pi from now on; stored in `~/.pi/agent/orchestrator/config.json` (`{"defaultMode": false}`), not in pi's settings |
+| `PI_ORCHESTRATOR=0` (or `off`) | this one pi process; the stored default is not read (`PI_ORCHESTRATOR=1` / `on` opts one pi in, also non-interactively and when the default is off; the smoke test uses it) |
+
+The default of the default is on. With the mode off, pi is a plain pi: the orchestrator tools stay
+inactive, nothing is added to the prompt, no widgets show and nothing polls GitHub.
 
 ### Reload and restart
 
@@ -341,7 +373,8 @@ iTerm2 with CSI-u). Not Terminal.app; tmux usually not even with `extended-keys`
 `~/.pi/agent/orchestrator/<repo>-<hash>/` holds `registry.json`, `durable.sqlite` (durable workers'
 conversations; with its `-wal`/`-shm` files), `orchestrator.sqlite` (orchestrator chats and their mirror),
 `durable-children.json` (bash processes of durable workers),
-`sessions/` (classic worker session files) and `worktrees/<id>/`. Nothing is written into the repository's working tree. `PI_ORCHESTRATOR_HOME` moves
+`sessions/` (classic worker session files) and `worktrees/<id>/`; `config.json` next to those directories holds
+the global default-mode switch. Nothing is written into the repository's working tree. `PI_ORCHESTRATOR_HOME` moves
 the root (the tests use it).
 
 ## Development
@@ -377,7 +410,9 @@ next to the reset, and that the worker answers in its new context.
 It restarts pi (a plain new session) and checks that `/orchestrator` continues the latest chat, which still
 knows a codeword from the first chat. It runs `/compact`, which must roll over to a third chat with one
 compaction entry in the second, has the model use `orch_history`, then restarts again and checks that
-`/orchestrator on` reopens the third chat.
+`/orchestrator on` reopens the third chat. Last, the default mode: a pi started with `PI_ORCHESTRATOR=1` and no
+command turns the mode on in the third chat by itself, and a plain rpc pi stays off and says why in
+`/orchestrator status`.
 
 Layout: `src/types.ts` is the contract between core and UI; `src/core/` is UI-free (registry, worktree,
 host, durable-host, durable-env, handoff, chats, manager, inbox, prompts, tools, transcript); `src/orchestrator-chat.ts`

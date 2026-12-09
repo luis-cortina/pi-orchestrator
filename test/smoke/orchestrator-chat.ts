@@ -11,6 +11,9 @@
  * 3. Compaction. `/compact` (pi's compaction, as when it triggers by itself) becomes a rollover too: the
  *    old chat gets one compaction entry with the note, and a third chat starts.
  * 4. Restart again: `/orchestrator` switches to the saved latest chat file.
+ * 5. Default mode: a plain pi start with no command (PI_ORCHESTRATOR=1, as rpc mode is non-interactive)
+ *    turns the mode on by itself in the latest chat; without the opt-in, rpc mode stays plain and
+ *    `/orchestrator status` says why.
  */
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -140,6 +143,21 @@ async function main(): Promise<number> {
 		await rpc.send({ type: "prompt", message: "/orchestrator on" });
 		await rpc.waitFor((r) => r.type === "extension_ui_request" && /orchestrator mode on .*; chat #3$/.test(r.message ?? ""), 30_000, "mode on in chat #3");
 		check("after another restart /orchestrator on reopens chat #3", (await sessionFile(rpc)) === third);
+		await rpc.close();
+
+		// ---- 5: orchestrator as the default mode -------------------------------------------------
+		rpc = new Rpc(repo, { ...env, PI_ORCHESTRATOR: "1" }, { sessionArgs: ["--session-dir", sessions] });
+		const auto = await rpc.waitFor((r) => r.type === "extension_ui_request" && /orchestrator mode on .*; chat #3$/.test(r.message ?? ""), 30_000, "mode on by default in chat #3");
+		check("a pi start with the default (no command) turns the mode on in the latest chat", (await sessionFile(rpc)) === third, `${auto.message}`);
+		await rpc.close();
+		rpc = new Rpc(repo, { ...env, PI_ORCHESTRATOR: "" }, { sessionArgs: ["--session-dir", sessions] });
+		await rpc.send({ type: "prompt", message: "/orchestrator status" });
+		const st = await rpc.waitFor((r) => r.type === "extension_ui_request" && /default mode/.test(r.message ?? ""), 30_000, "the status");
+		check(
+			"rpc mode without the opt-in stays plain and says why",
+			/^orchestrator off/.test(st.message) && /default mode on · pi runs non-interactively \(rpc\)/.test(st.message) && !rpc.notifications().some((n) => /orchestrator mode on/.test(n)),
+			st.message,
+		);
 	} catch (err) {
 		check("scenario completed", false, (err as Error).stack ?? String(err));
 		const tail = rpc.log.slice(-15).map((r) => JSON.stringify(r).slice(0, 300));
