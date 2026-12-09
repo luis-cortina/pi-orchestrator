@@ -379,34 +379,35 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	async kill(id: string): Promise<{ worktreePreserved: boolean; reason?: string }> {
 		const r = this.mustGet(id);
 		this.ensureOwner();
+		// until the record says terminated: a restore whose start finishes meanwhile stops its session
 		this.killing.add(id);
 		try {
 			await this.stopSession(id);
 			// detached durable worker (interrupted, restore failed, not restored yet): its run is still
 			// in the store, and would resume the next time the store opens
 			await this.releaseDurable(r);
+			let worktreePreserved = false;
+			let reason: string | undefined;
+			if (r.terminated) {
+				worktreePreserved = wt.worktreeExists(r.worktreePath);
+				reason = "already terminated";
+			} else {
+				reason = await this.keepReason(r);
+				worktreePreserved = reason !== undefined;
+				if (!worktreePreserved) await wt.removeWorktree(this.d.registry.repoRoot, r.worktreePath);
+			}
+			this.d.registry.update(id, {
+				terminated: true,
+				activity: "exited",
+				index: 0,
+				lastActivityAt: Date.now(),
+				interrupted: undefined,
+				restoreError: undefined,
+			});
+			return { worktreePreserved, reason };
 		} finally {
 			this.killing.delete(id);
 		}
-		let worktreePreserved = false;
-		let reason: string | undefined;
-		if (r.terminated) {
-			worktreePreserved = wt.worktreeExists(r.worktreePath);
-			reason = "already terminated";
-		} else {
-			reason = await this.keepReason(r);
-			worktreePreserved = reason !== undefined;
-			if (!worktreePreserved) await wt.removeWorktree(this.d.registry.repoRoot, r.worktreePath);
-		}
-		this.d.registry.update(id, {
-			terminated: true,
-			activity: "exited",
-			index: 0,
-			lastActivityAt: Date.now(),
-			interrupted: undefined,
-			restoreError: undefined,
-		});
-		return { worktreePreserved, reason };
 	}
 
 	/**
@@ -832,7 +833,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			while (next < jobs.length) {
 				const { id, intr } = jobs[next++];
 				try {
-					if (this.get(id)?.terminated) continue; // killed while waiting for a lane
+					if (this.get(id)?.terminated || this.killing.has(id)) continue; // killed while waiting for a lane
 					if (this.closing) continue; // not attempted: its marker stays for the next start
 					reg.update(id, { interrupted: undefined }); // one attempt per interruption, persisted first
 					const outcome = await this.restoreInterrupted(id, intr);
@@ -883,12 +884,13 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		const r = this.mustGet(id);
 		const reg = this.d.registry;
 		await this.hostFor(r.runtime).checkModel?.(r.model);
-		if (r.terminated) return "killed";
+		if (r.terminated || this.killing.has(id)) return "killed";
 		if (!wt.worktreeExists(r.worktreePath)) throw new Error(`worktree ${r.worktreePath} is missing`);
 		const resume = hasSession(r);
 		reg.update(id, { activity: "starting", lastActivityAt: Date.now(), restoreError: undefined, ...(resume ? {} : { sessionFile: undefined }) });
 		await this.startSession(id);
-		if (this.get(id)?.terminated) {
+		// a kill marks the record terminated only after its own checks (git status): `killing` covers that gap
+		if (this.get(id)?.terminated || this.killing.has(id)) {
 			// killed while its session was starting: the kill found no session to stop, so stop it here
 			await this.stopSession(id);
 			reg.update(id, { activity: "exited" });

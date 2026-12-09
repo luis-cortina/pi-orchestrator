@@ -89,7 +89,7 @@ test("extension: the PR observer runs only while the mode is on, and stops at sh
 	}
 });
 
-test("extension: /orchestrator config shows and changes autoRestore, runtime and rolloverAt", async () => {
+test("extension: /orchestrator config shows and changes autoRestore, runtime, rolloverAt, maxWorkers and stuckAfter", async () => {
 	const t = tempRepo();
 	const home = process.env.PI_ORCHESTRATOR_HOME;
 	const log = console.log;
@@ -108,10 +108,17 @@ test("extension: /orchestrator config shows and changes autoRestore, runtime and
 			await cmd.handler(args, ctx);
 			return said.at(-1)!;
 		};
-		assert.equal(await run("config"), "autoRestore on\nruntime durable (new workers)\nrolloverAt 70%");
+		assert.equal(await run("config"), "autoRestore on\nruntime durable (new workers)\nrolloverAt 70%\nmaxWorkers 4\nstuckAfter 10 min");
 		assert.equal(await run("config runtime classic"), "runtime classic for new workers (existing workers keep theirs)");
 		assert.equal(await run("config rolloverAt 60%"), "rolloverAt 60%");
-		assert.equal(await run("config"), "autoRestore on\nruntime classic (new workers)\nrolloverAt 60%");
+		assert.equal(await run("config"), "autoRestore on\nruntime classic (new workers)\nrolloverAt 60%\nmaxWorkers 4\nstuckAfter 10 min");
+		assert.equal(await run("config maxWorkers 2"), "maxWorkers 2");
+		assert.match(await run("config maxWorkers 0"), /maxWorkers must be a whole number/);
+		assert.equal(await run("config stuckAfter 15"), "stuckAfter 15 min");
+		assert.equal(await run("config stuckAfter off"), "stuckAfter off");
+		assert.match(await run("config stuckAfter soon"), /stuckAfter must be/);
+		assert.match(await run("config"), /maxWorkers 2\nstuckAfter off$/);
+		assert.match(await run("rollover nope"), /unknown session nope/);
 		assert.match(await run("config runtime fast"), /usage: \/orchestrator config/);
 		assert.match(await run("config rolloverAt 99"), /rolloverAt must be/);
 		assert.match(await run("config"), /rolloverAt 60%/, "a rejected value changes nothing");

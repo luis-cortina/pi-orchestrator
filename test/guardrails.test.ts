@@ -281,3 +281,282 @@ test("bug: an orchestrator rollover that keeps failing backs off, gives up after
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+// ---- worker cap ------------------------------------------------------------------------------------
+
+test("cap: a spawn past maxWorkers fails with code capacity before anything is created; a kill frees a slot", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		h.m.setMaxWorkers(2);
+		const a = await h.m.spawn({ name: "a", prompt: "t" });
+		await h.m.spawn({ name: "b", prompt: "t" });
+		const err = await h.m.spawn({ name: "c", prompt: "t" }).catch((e: Error & { code?: string }) => e);
+		assert.ok(err instanceof Error);
+		assert.equal((err as Error & { code?: string }).code, "capacity");
+		assert.match(err.message, /2 workers already running \(maxWorkers 2\)/);
+		assert.equal(h.registry.all().length, 2, "no record, worktree or branch for the refused spawn");
+		await h.m.kill(a.id);
+		await h.m.spawn({ name: "c", prompt: "t" });
+		assert.throws(() => h.m.setMaxWorkers(0), /at least 1/);
+		assert.equal(diskRegistry(h.registry).settings.maxWorkers, 2, "persisted");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("cap: concurrent spawns cannot overshoot it; exited workers do not count", async () => {
+	const host = new FakeHost();
+	host.startDelayMs = 30;
+	const h = await harness({ host });
+	try {
+		h.m.claim();
+		h.m.setMaxWorkers(2);
+		const results = await Promise.allSettled([1, 2, 3].map((i) => h.m.spawn({ name: `w${i}`, prompt: "t" })));
+		assert.deepEqual(
+			results.map((r) => r.status),
+			["fulfilled", "fulfilled", "rejected"],
+		);
+		// a worker whose session failed holds no slot
+		host.failNext = true;
+		const [first] = h.m.list();
+		await h.m.kill(first.id);
+		await assert.rejects(h.m.spawn({ name: "bad", prompt: "t" }), /boom/);
+		await h.m.spawn({ name: "ok", prompt: "t" });
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("cap: a manual restore past it fails with code capacity", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		h.m.setMaxWorkers(1);
+		const a = await h.m.spawn({ name: "a", prompt: "t" });
+		await h.m.kill(a.id);
+		await h.m.spawn({ name: "b", prompt: "t" });
+		await assert.rejects(h.m.restore(a.id), (e: Error & { code?: string }) => e.code === "capacity");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("cap: an automatic restore starts at most maxWorkers, queues the rest in slot order, and starts them as slots free up", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		h.m.setMaxWorkers(5);
+		const ids: string[] = [];
+		for (let i = 0; i < 4; i++) ids.push((await h.m.spawn({ name: `w${i}`, prompt: "t" })).id);
+		await h.m.shutdown("reload");
+
+		const h1 = await harness({ at: { repo: h.repo, home: h.home, cleanup: () => {} } });
+		h1.m.claim();
+		h1.m.setMaxWorkers(2);
+		h1.m.setActive(true);
+		const s = await h1.m.autoRestore();
+		assert.deepEqual(s?.continuing, ids.slice(0, 2), "the first two, in dashboard order");
+		assert.deepEqual(s?.queued, ids.slice(2));
+		assert.match(s!.text, /wait for a free worker slot \(maxWorkers 2\)/);
+		assert.ok(h1.registry.get(ids[2])!.interrupted, "a queued worker keeps its interruption (the queue survives a restart)");
+		assert.equal(h1.m.occupied(), 2);
+		// a slot frees up: the next one comes back by itself
+		await h1.m.kill(ids[0]);
+		for (let i = 0; i < 50 && !h1.host.handles.has(ids[2]); i++) await sleep(10);
+		assert.ok(h1.host.handles.has(ids[2]), "started when a slot freed up");
+		assert.ok(!h1.host.handles.has(ids[3]), "the last one still waits");
+		assert.ok(h1.notices.some((n) => /restored 1 worker/.test(n)), `a notice for the late restore: ${h1.notices}`);
+		// raising the cap starts the rest
+		h1.m.setMaxWorkers(3);
+		for (let i = 0; i < 50 && !h1.host.handles.has(ids[3]); i++) await sleep(10);
+		assert.ok(h1.host.handles.has(ids[3]));
+		await h1.m.shutdown();
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("cap: at store open, a durable worker queued for a slot is held (continued later), not resumed headless", async () => {
+	const h = await harness({ durableHost: new FakeHost({ durable: true }) });
+	try {
+		h.m.claim();
+		const a = await h.m.spawn({ name: "a", prompt: "t" });
+		const b = await h.m.spawn({ name: "b", prompt: "t" });
+		await h.m.shutdown("reload");
+		const next = await harness({ durableHost: new FakeHost({ durable: true }), at: { repo: h.repo, home: h.home, cleanup: () => {} } });
+		next.m.claim();
+		next.m.setMaxWorkers(1);
+		assert.equal(next.m.admitDurable(a.durableConversationId!), "run", "first in line gets the slot");
+		assert.equal(next.m.admitDurable(b.durableConversationId!), "hold", "queued: held");
+	} finally {
+		h.cleanup();
+	}
+});
+
+// ---- stuck / idle detection -------------------------------------------------------------------------
+
+const MIN = 60_000;
+
+test("stuck: a running worker with no progress is nudged once, then flagged and reported once per episode", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		const r = await h.m.spawn({ name: "w", prompt: "task" });
+		const handle = h.host.h(r.id);
+		const t0 = Date.now();
+		h.m.checkStuck(t0 + 5 * MIN);
+		assert.equal(handle.followUps.length, 0, "not before stuckAfter (10 min)");
+		h.m.checkStuck(t0 + 11 * MIN);
+		assert.equal(handle.followUps.length, 1, "one nudge");
+		assert.match(handle.followUps[0], /^\[from orchestrator system\] You have shown no progress for 10 minutes\. Report your status now with orch_report/);
+		assert.equal(h.m.get(r.id)!.status, "working", "not flagged yet");
+		h.m.checkStuck(t0 + 15 * MIN);
+		assert.equal(handle.followUps.length, 1, "no second nudge");
+		h.m.checkStuck(t0 + 22 * MIN);
+		assert.equal(h.m.get(r.id)!.status, "stuck", "flagged on the dashboard");
+		const stuck = h.delivered.flatMap((d) => d.entries).filter((e) => e.kind === "stuck");
+		assert.equal(stuck.length, 1);
+		assert.match(stuck[0].text, /\[stuck detection\] no progress/);
+		h.m.checkStuck(t0 + 40 * MIN);
+		assert.equal(h.delivered.flatMap((d) => d.entries).filter((e) => e.kind === "stuck").length, 1, "reported once per episode");
+		// progress ends the episode
+		handle.emit({ type: "assistant", text: "back", done: false });
+		assert.equal(h.m.get(r.id)!.status, "working");
+		assert.equal(h.m.get(r.id)!.stuck, undefined);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("stuck: a worker waiting on a long tool call is never flagged", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		const r = await h.m.spawn({ name: "w", prompt: "task" });
+		const handle = h.host.h(r.id);
+		handle.emit({ type: "tool_start", id: "t1", name: "bash", args: { command: "npm test" } });
+		const t0 = Date.now();
+		for (const m of [11, 25, 60, 120]) h.m.checkStuck(t0 + m * MIN);
+		assert.equal(handle.followUps.length, 0);
+		assert.equal(h.m.get(r.id)!.stuck, undefined);
+		handle.emit({ type: "tool_end", id: "t1", name: "bash", text: "ok", isError: false });
+		h.m.checkStuck(Date.now() + 11 * MIN);
+		assert.equal(handle.followUps.length, 1, "after the tool call ends, the clock runs again");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("stuck: an idle worker that did not report done / needs_input is nudged, then flagged; a report ends it", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		const r = await h.m.spawn({ name: "w", prompt: "task" });
+		const handle = h.host.h(r.id);
+		handle.finish("I think it works");
+		const t0 = Date.now();
+		h.m.checkStuck(t0 + 11 * MIN);
+		assert.equal(handle.sent.length, 2, "nudged (a turn, the worker was idle)");
+		assert.match(handle.sent[1], /went idle without reporting done or needs_input/);
+		handle.finish("still nothing"); // the nudge turn ends without a report
+		h.m.checkStuck(t0 + 22 * MIN);
+		assert.equal(h.m.get(r.id)!.status, "stuck");
+		assert.equal(h.delivered.flatMap((d) => d.entries).filter((e) => e.kind === "stuck").length, 1);
+		await handle.tool("orch_report", { kind: "done", note: "done now" });
+		assert.equal(h.m.get(r.id)!.status, "idle");
+		h.m.checkStuck(t0 + 60 * MIN);
+		assert.equal(handle.sent.length, 2, "reported done: nothing more");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("stuck: a worker that reported done, or was never given work, or is waiting on input is left alone; stuckAfter 0 turns it off", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		const done = await h.m.spawn({ name: "done", prompt: "task" });
+		await h.host.h(done.id).tool("orch_report", { kind: "done", note: "ok" });
+		h.host.h(done.id).finish("ok");
+		const asks = await h.m.spawn({ name: "asks", prompt: "task" });
+		await h.host.h(asks.id).tool("orch_report", { kind: "needs_input", note: "which db?" });
+		h.host.h(asks.id).finish("waiting");
+		h.m.checkStuck(Date.now() + 60 * MIN);
+		assert.equal(h.host.h(done.id).sent.length, 1);
+		assert.equal(h.host.h(asks.id).sent.length, 1);
+
+		const busy = await h.m.spawn({ name: "busy", prompt: "task" });
+		h.m.setStuckAfter(0);
+		h.m.checkStuck(Date.now() + 600 * MIN);
+		assert.equal(h.host.h(busy.id).followUps.length, 0, "off");
+		h.m.setStuckAfter(30);
+		h.m.checkStuck(Date.now() + 20 * MIN);
+		assert.equal(h.host.h(busy.id).followUps.length, 0, "30 minutes now");
+		h.m.checkStuck(Date.now() + 31 * MIN);
+		assert.equal(h.host.h(busy.id).followUps.length, 1);
+		assert.throws(() => h.m.setStuckAfter(-1), /minutes/);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("stuck: the episode survives a restart (no second nudge); new work from the orchestrator starts a new one", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		const r = await h.m.spawn({ name: "w", prompt: "task" });
+		h.host.h(r.id).finish("hm");
+		h.m.checkStuck(Date.now() + 11 * MIN);
+		h.host.h(r.id).finish("hm again");
+		assert.ok(h.m.get(r.id)!.stuck?.nudgedAt);
+		await h.m.shutdown("quit");
+		const h1 = await harness({ at: { repo: h.repo, home: h.home, cleanup: () => {} } });
+		h1.m.claim();
+		await h1.m.autoRestore();
+		const handle = h1.host.h(r.id);
+		h1.m.checkStuck(Date.now() + 25 * MIN); // nudged at +11 min before the restart
+		assert.equal(handle.sent.length, 0, "no second nudge after the restart");
+		assert.equal(h1.m.get(r.id)!.status, "stuck", "flagged instead");
+		await h1.m.send(h1.m.orchestratorId, r.id, "try this instead");
+		assert.equal(h1.m.get(r.id)!.stuck, undefined, "new work: a new episode");
+		await h1.m.shutdown();
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("rollover by hand: a classic worker has none; an unknown or stopped worker is refused", async () => {
+	const h = await harness();
+	try {
+		h.m.claim();
+		const r = await h.m.spawn({ name: "w", prompt: "task" });
+		await assert.rejects(h.m.rolloverWorker(r.id), /classic runtime: pi compacts it/);
+		await assert.rejects(h.m.rolloverWorker("nope"), /unknown session/);
+		await h.m.kill(r.id);
+		await assert.rejects(h.m.rolloverWorker(r.id), /not running/);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("rollover backoff is persisted on the worker record and handed to the next session", async () => {
+	const h = await harness({ durableHost: new FakeHost({ durable: true }) });
+	try {
+		h.m.claim();
+		const r = await h.m.spawn({ name: "w", prompt: "task" });
+		const state = { failures: 2, retryAt: Date.now() + 5 * MIN, error: "provider down" };
+		h.durableHost!.h(r.id).emit({ type: "rollover_retry", state });
+		assert.deepEqual(h.m.get(r.id)!.rolloverRetry, state);
+		await h.m.shutdown("reload");
+		const h1 = await harness({ durableHost: new FakeHost({ durable: true }), at: { repo: h.repo, home: h.home, cleanup: () => {} } });
+		h1.m.claim();
+		await h1.m.autoRestore();
+		assert.deepEqual(h1.durableHost!.starts.at(-1)!.rolloverRetry, state);
+		h1.durableHost!.h(r.id).emit({ type: "rollover_retry", state: undefined });
+		assert.equal(h1.m.get(r.id)!.rolloverRetry, undefined);
+		await h1.m.shutdown();
+	} finally {
+		h.cleanup();
+	}
+});

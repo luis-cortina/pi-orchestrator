@@ -332,7 +332,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 	});
 
 	pi.registerCommand("orchestrator", {
-		description: "Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover",
+		description: "Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover [<id>]",
 		getArgumentCompletions: (prefix) => {
 			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup", "config", "rollover"];
 			const items = subs.filter((s) => s.startsWith(prefix.trim())).map((s) => ({ value: s, label: s }));
@@ -438,9 +438,12 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					case "config": {
 						const [key, value] = rest;
 						const st = m.registry.settings;
-						const usage = "usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent>]";
+						const usage =
+							"usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | maxWorkers <n> | stuckAfter <minutes>]";
 						if (!key) {
-							say(`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%`);
+							say(
+								`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%\nmaxWorkers ${st.maxWorkers}\nstuckAfter ${st.stuckAfter ? `${st.stuckAfter} min` : "off"}`,
+							);
 							break;
 						}
 						if (key === "autoRestore") {
@@ -456,6 +459,15 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 							const n = Number(String(value ?? "").replace(/%$/, ""));
 							m.setRolloverAt(n);
 							say(`rolloverAt ${n}%`);
+						} else if (key === "maxWorkers") {
+							const n = Number(value);
+							m.setMaxWorkers(n);
+							say(`maxWorkers ${n}`);
+						} else if (key === "stuckAfter") {
+							const n = value === "off" ? 0 : Number(String(value ?? "").replace(/m(in)?$/, ""));
+							if (value === undefined) throw new Error(usage);
+							m.setStuckAfter(n);
+							say(`stuckAfter ${n ? `${n} min` : "off"}`);
 						} else throw new Error(usage);
 						break;
 					}

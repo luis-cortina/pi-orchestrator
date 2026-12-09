@@ -16,6 +16,11 @@ test("projectKey and idPrefix", () => {
 
 test("status derivation: terminated > needs_input > working > idle > exited", () => {
 	assert.equal(deriveStatus({ terminated: true, activity: "active" }), "terminated");
+	const stuck = { reason: "no_progress" as const, nudgedAt: 1, flaggedAt: 2 };
+	assert.equal(deriveStatus({ terminated: false, activity: "active", stuck }), "stuck");
+	assert.equal(deriveStatus({ terminated: false, activity: "idle", stuck }), "stuck");
+	assert.equal(deriveStatus({ terminated: false, activity: "waiting_input", stuck }), "needs_input");
+	assert.equal(deriveStatus({ terminated: false, activity: "active", stuck: { ...stuck, flaggedAt: undefined } }), "working", "nudged, not flagged yet");
 	assert.equal(deriveStatus({ terminated: false, activity: "waiting_input" }), "needs_input");
 	assert.equal(deriveStatus({ terminated: false, activity: "active" }), "working");
 	assert.equal(deriveStatus({ terminated: false, activity: "idle" }), "idle");

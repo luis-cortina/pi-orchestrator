@@ -444,9 +444,12 @@ test("a worker killed during a restore pass is not restored, not reported, and l
 		const h1 = await reopen(h, { restoreConcurrency: 1 });
 		h1.host.startDelayMs = 40;
 		const pass = h1.m.autoRestore();
-		await new Promise((r) => setTimeout(r, 10)); // ids[0] is starting, ids[1] and ids[2] wait for the lane
-		const k0 = await h1.m.kill(ids[0]); // kill lands while its start is in flight
-		const k2 = await h1.m.kill(ids[2]); // kill lands while it waits for a lane
+		// deterministic: wait until ids[0]'s session start is in flight (ids[1] and ids[2] wait for the lane)
+		while (!h1.host.starts.some((o) => o.id === ids[0])) await new Promise((r) => setTimeout(r, 1));
+		// both kills land now: ids[0] while its start is in flight, ids[2] while it waits for a lane. A kill
+		// finishes only after its own git checks, which can outlast the start (a loaded machine): the pass
+		// must still not restore either of them
+		const [k0, k2] = await Promise.all([h1.m.kill(ids[0]), h1.m.kill(ids[2])]);
 		assert.ok(k0.worktreePreserved && k2.worktreePreserved);
 		const s = await pass;
 
