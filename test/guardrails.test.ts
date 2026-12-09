@@ -191,6 +191,9 @@ test("bug: a worker rollover that keeps failing backs off, gives up after a cap,
 		assert.match(msg, /rolled over/);
 		assert.equal(noteAsks, 5);
 		assert.ok(log.events.some((e) => e.type === "rollover"));
+		const notes = log.events.flatMap((e) => (e.type === "notice" ? [e.text] : []));
+		assert.ok(notes.some((t) => /^rollover requested by hand: writing a handoff note/.test(t)), `${notes}`);
+		assert.ok(!notes.some((t) => /undefined/.test(t)), `no "undefined" in a notice: ${notes}`);
 		h.dispose();
 		await host.close();
 	} finally {

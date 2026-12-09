@@ -644,7 +644,8 @@ class DurableHandle implements WorkerHandle {
 		this.rolling = true;
 		this.rollAbort = new AbortController();
 		const signal = this.rollAbort.signal;
-		this.onEvent({ type: "notice", text: `context at ${tokens} tokens: writing a handoff note and rolling over` });
+		const why = manual ? "rollover requested by hand" : tokens ? `context at ${tokens} tokens` : "context past the rollover point";
+		this.onEvent({ type: "notice", text: `${why}: writing a handoff note and rolling over` });
 		const rolled = () => {
 			if (this.retry?.failures && !manual)
 				this.d.notice?.(`orchestrator: rollover of ${this.opts.id} succeeded after ${this.retry.failures} failed attempt(s)`, "info");
