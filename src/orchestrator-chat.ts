@@ -25,6 +25,8 @@ import { handoffRequest, type Msg, ORCHESTRATOR_HANDOFF_SYSTEM, orchestratorHand
 
 export const HANDOFF_MESSAGE = "orchestrator-handoff";
 export const ROLLOVER_COMMAND = "/orchestrator rollover";
+/** A dispatched rollover command runs at once (pi is idle); one that has not run by then never will. */
+const DISPATCH_TTL_MS = 30_000;
 
 export interface OrchestratorChatDeps {
 	pi: Pick<ExtensionAPI, "sendUserMessage">;
@@ -72,8 +74,11 @@ export class OrchestratorChat {
 	private timer: ReturnType<typeof setInterval> | undefined;
 	private warnedAt: number | undefined;
 	private writing = false;
-	/** The pending `/orchestrator rollover` was dispatched by this controller (not typed by the human). */
-	private dispatched = false;
+	/**
+	 * When this controller dispatched `/orchestrator rollover` (not typed by the human). A dispatch that
+	 * never reaches rollover() expires, so a later manual command is not mistaken for it.
+	 */
+	private dispatchedAt: number | undefined;
 
 	constructor(deps: OrchestratorChatDeps) {
 		this.d = deps;
@@ -86,6 +91,7 @@ export class OrchestratorChat {
 	/** Session start / mode on: find this chat, and finish a rollover a crash interrupted. */
 	attach(ctx: ExtensionContext): void {
 		this.stopTimer();
+		this.dispatchedAt = undefined;
 		this.chat = undefined;
 		this.warnedAt = undefined;
 		const store = this.d.store();
@@ -130,6 +136,7 @@ export class OrchestratorChat {
 
 	detach(): void {
 		this.stopTimer();
+		this.dispatchedAt = undefined;
 		this.chat = undefined;
 	}
 
@@ -293,10 +300,10 @@ export class OrchestratorChat {
 			}
 			this.stopTimer();
 			try {
-				this.dispatched = true;
+				this.dispatchedAt = this.now();
 				this.d.pi.sendUserMessage(ROLLOVER_COMMAND, { expandPromptTemplates: true });
 			} catch (err) {
-				this.dispatched = false;
+				this.dispatchedAt = undefined;
 				this.recordFailure(`it failed to start: ${(err as Error).message}`);
 			}
 		};
@@ -318,8 +325,8 @@ export class OrchestratorChat {
 	 * resolves to undefined, so a rollover that keeps failing is not reported at every turn.
 	 */
 	async rollover(ctx: ExtensionCommandContext): Promise<string | undefined> {
-		const auto = this.dispatched;
-		this.dispatched = false;
+		const auto = this.dispatchedAt !== undefined && this.now() - this.dispatchedAt < DISPATCH_TTL_MS;
+		this.dispatchedAt = undefined;
 		const store = this.d.store();
 		if (!store || !this.d.active()) throw new Error("orchestrator mode is off");
 		const file = ctx.sessionManager.getSessionFile();

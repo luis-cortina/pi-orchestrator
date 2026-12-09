@@ -630,3 +630,46 @@ test("pid reuse guard: a wall-clock step never makes a live owner look dead; a r
 	assert.equal(ownerAlive({ pid: 42 }, probe({ now: 0, uptime: 0, age: 5 })), true, "old record without a start: the pid decides");
 	assert.equal(ownerAlive(owner, { ...probe({ now: 0, uptime: 0, age: 0 }), alive: () => false }), false, "pid gone");
 });
+
+test("orchestrator rollover: a dispatch that never ran expires; a later typed /orchestrator rollover is manual (reports its error)", async () => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-orch-dispatch-")));
+	try {
+		const store = new ChatStore(join(dir, "state"));
+		const sent: string[] = [];
+		let now = 1_000_000;
+		const chat = new OrchestratorChat({
+			pi: { sendUserMessage: ((t: string) => void sent.push(t)) as never },
+			store: () => store,
+			active: () => true,
+			rolloverAt: () => 70,
+			facts: () => "",
+			modeEntry: () => ({ customType: "orchestrator-mode", data: { active: true } }),
+			notice: () => {},
+			pollMs: 5,
+			now: () => now,
+		});
+		const file = join(dir, "o.jsonl");
+		writeFileSync(file, "{}\n");
+		const ctx = {
+			hasUI: false,
+			model: { provider: "p", id: "m" },
+			isIdle: () => true,
+			getContextUsage: () => ({ tokens: 10, contextWindow: 100_000, percent: 0 }),
+			sessionManager: { getSessionFile: () => file, getBranch: () => [{ id: "e1", type: "message", message: { role: "user", content: "hi" } }] },
+			modelRegistry: { complete: async () => ({ role: "assistant", content: [{ type: "text", text: "N" }], stopReason: "stop" }) },
+			newSession: async () => {
+				throw new Error("cannot create session");
+			},
+		} as never;
+		chat.attach(ctx);
+		store.setPending(chat.current!.id, "NOTE", "e1");
+		chat.attach(ctx); // the pending note is dispatched
+		await sleep(30);
+		assert.deepEqual(sent, [ROLLOVER_COMMAND], "dispatched, but the command never runs");
+		now += 2 * 60_000;
+		await assert.rejects(chat.rollover(ctx), /cannot create session/, "typed by the human: its error is reported");
+		store.close();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
