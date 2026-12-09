@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import orchestratorExtension from "../src/index.ts";
 import { FakeGh } from "./helpers/fake-gh.ts";
@@ -268,6 +271,74 @@ test("extension: the latest-chat activation flag is consumed at every start, cle
 		store.close();
 	} finally {
 		console.log = log;
+		if (home === undefined) delete process.env.PI_ORCHESTRATOR_HOME;
+		else process.env.PI_ORCHESTRATOR_HOME = home;
+		t.cleanup();
+	}
+});
+
+test("extension: config intake / notify, /orchestrator intake, and intake only polls while the mode is on", async () => {
+	const t = tempRepo();
+	const home = process.env.PI_ORCHESTRATOR_HOME;
+	const log = console.log;
+	const err = console.error;
+	const said: string[] = [];
+	process.env.PI_ORCHESTRATOR_HOME = t.home;
+	console.log = (s: string) => said.push(String(s));
+	console.error = (s: string) => said.push(String(s));
+	const gh = new FakeGh();
+	const pi = fakePi();
+	try {
+		execFileSync("git", ["remote", "add", "origin", "https://github.com/o/r.git"], { cwd: t.repo });
+		orchestratorExtension(pi.api as never, { gh });
+		const ctx = { cwd: t.repo, hasUI: false, mode: "print", sessionManager: { getBranch: () => [], getSessionFile: () => undefined } };
+		await pi.emit("session_start", ctx);
+		const cmd = pi.commands.get("orchestrator")!;
+		const run = async (args: string) => {
+			await cmd.handler(args, ctx);
+			return said.at(-1)!;
+		};
+		assert.equal(await run("config intake"), 'intake off (label "agent", assignee any, max 2 workers)');
+		assert.equal(await run("config notify"), "notify on");
+		assert.equal(await run("config intake assignee *"), 'intake off (label "agent", assignee *, max 2 workers)');
+		assert.equal(await run("config intake label none"), "assignee * without a label would select every assigned issue: set a label too");
+		assert.equal(await run("config intake assignee none"), 'intake off (label "agent", assignee none, max 2 workers)');
+		assert.equal(await run("config intake label none"), "assignee none without a label would select every unassigned issue: set a label too");
+		assert.equal(await run("config intake assignee @me"), 'intake off (label "agent", assignee @me, max 2 workers)');
+		assert.equal(await run("config intake label none"), "intake off (label any, assignee @me, max 2 workers)");
+		assert.equal(await run("config intake assignee any"), "intake needs a label or an assignee to select issues (both are unset)");
+		assert.equal(await run("config intake label -x"), 'label and assignee must not start with "-"');
+		assert.equal(await run("config intake label agent"), 'intake off (label "agent", assignee @me, max 2 workers)');
+		assert.equal(await run("config intake assignee *"), 'intake off (label "agent", assignee *, max 2 workers)');
+		assert.equal(await run("config intake max 0"), "intake max must be a whole number from 1 to 20");
+		assert.equal(await run("config intake max 3"), 'intake off (label "agent", assignee *, max 3 workers)');
+		assert.match(await run("config intake sideways"), /usage: \/orchestrator config intake/);
+		assert.equal(await run("config notify command notify-send 'pi' \"$(cat)\""), `notify on (command: notify-send 'pi' "$(cat)")`);
+		assert.equal(await run("config notify off"), `notify off (command: notify-send 'pi' "$(cat)")`);
+		assert.equal(await run("config notify command off"), "notify off");
+		assert.equal(await run("config intake on"), 'intake on (label "agent", assignee *, max 3 workers)');
+		assert.match(await run("intake poll"), /turn orchestrator mode on first/);
+		assert.match(await run("intake retry #12"), /issue #12: intake holds nothing for it/);
+		assert.match(await run("intake sideways"), /usage: \/orchestrator intake \[poll \| retry <issue>\]/);
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(gh.count("issues"), 0, "intake does not poll while the mode is off");
+
+		gh.issues = [{ number: 3, title: "Do it", body: "b", url: "https://github.com/o/r/issues/3", labels: [{ name: "agent" }], assignees: [{ login: "x" }] }];
+		await cmd.handler("on", ctx);
+		await new Promise((r) => setTimeout(r, 300));
+		assert.equal(gh.issueFilters[0].repo, "o/r");
+		// no model in this fake pi: the spawn fails, intake backs off and the issue is not held
+		assert.match(await run("intake"), /issue intake on \(label "agent", assignee \*, max 3\); backing off 300s: no model.*\n#3 failed: no model/);
+		assert.match(await run("status"), /issue intake on/);
+		// settings persist in registry.json
+		const reg = JSON.parse(readFileSync(join(t.home, readdirSync(t.home)[0], "registry.json"), "utf8"));
+		assert.deepEqual(reg.settings.intake, { enabled: true, label: "agent", assignee: "*", max: 3 });
+		assert.deepEqual(reg.settings.notify, { enabled: false });
+		assert.equal(reg.sessions.length, 0);
+		await pi.emit("session_shutdown", ctx);
+	} finally {
+		console.log = log;
+		console.error = err;
 		if (home === undefined) delete process.env.PI_ORCHESTRATOR_HOME;
 		else process.env.PI_ORCHESTRATOR_HOME = home;
 		t.cleanup();

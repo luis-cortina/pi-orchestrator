@@ -183,6 +183,8 @@ export interface SessionRecord {
 	workAt?: number;
 	/** Stuck / idle detection: the current episode (nudged, then flagged); cleared by progress, a report or new work. */
 	stuck?: StuckState;
+	/** The GitHub issue this worker was spawned for by issue intake (never spawned twice per issue). */
+	issue?: IssueLink;
 }
 
 /**
@@ -197,6 +199,12 @@ export interface StuckState {
 	nudgedAt: number;
 	/** When it was flagged and reported to the orchestrator. */
 	flaggedAt?: number;
+}
+
+/** A same-repository GitHub issue a worker works on. */
+export interface IssueLink {
+	number: number;
+	url: string;
 }
 
 /** A chat within this many percentage points of rolloverAt is shown (and noticed) as close to it. */

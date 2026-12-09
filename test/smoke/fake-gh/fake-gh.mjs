@@ -2,7 +2,7 @@
 //
 // State lives in the JSON file $FAKE_GH_STATE, which the smoke test flips:
 //   { "ci": "pending" | "failing" | "passing", "mergeable": "MERGEABLE" | "CONFLICTING" | "UNKNOWN", "pr": {...} | null,
-//     "threads": [GraphQL reviewThread nodes], "reviews": [GraphQL latestReviews nodes] }
+//     "threads": [GraphQL reviewThread nodes], "reviews": [GraphQL latestReviews nodes], "issues"?: [gh issue list items] }
 // `gh pr create` records the PR there (numbered 1, 2, ...: one PR at a time), `gh pr merge` marks it merged (only at the matching head).
 // Every call is appended to $FAKE_GH_LOG.
 import { execFileSync } from "node:child_process";
@@ -89,6 +89,11 @@ else if (a0 === "pr" && a1 === "create") {
 	if (a1 === "list") out(args.includes("--json") ? prs : prs.map((p) => `#${p.number}\t${p.title}\t${p.headRefName}\tOPEN`).join("\n"));
 	else if (!prs.length) fail("no pull requests found for branch");
 	else out(args.includes("--json") ? prs[0] : `${prs[0].title} #${prs[0].number}\n${prs[0].url}`);
+} else if (a0 === "issue" && a1 === "list") {
+	// issue intake: open issues from the state file (`issues`), filtered by --label like gh
+	const label = flag("--label");
+	const issues = (load().issues ?? []).filter((i) => !label || (i.labels ?? []).some((l) => l.name === label));
+	out(issues);
 } else if (a0 === "pr" && a1 === "merge") {
 	const s = load();
 	if (!s.pr || (s.pr.state ?? "OPEN") !== "OPEN") fail("no open pull request to merge");

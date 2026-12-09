@@ -28,6 +28,8 @@ export interface SpawnOptions {
 	base?: string;
 	/** Push the branch and open a PR when done. Default: deps.publishDefault(). */
 	publish?: boolean;
+	/** Issue intake: the GitHub issue this worker is for (persisted on the record). */
+	issue?: import("../types.ts").IssueLink;
 }
 
 /** Prefix of PR feedback-loop messages to workers (CI failures, conflicts, base updates). */
@@ -340,6 +342,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 			base: await wt.prBaseFor(reg.repoRoot, startPoint),
 			publish,
 			runtime,
+			...(opts.issue ? { issue: opts.issue } : {}),
 		});
 		try {
 			release(); // the starting session holds the slot from here on (startSession marks it synchronously)
@@ -353,7 +356,8 @@ export class Manager implements Orchestrator, PrObserverTarget {
 				await wt.removeWorktree(reg.repoRoot, worktreePath).catch(() => {});
 				if (newBranch) await wt.deleteBranch(reg.repoRoot, branch).catch(() => {});
 			}
-			reg.update(id, { terminated: true, activity: "exited", index: 0 });
+			// a worker that never started does not hold its issue (intake may spawn for it again)
+			reg.update(id, { terminated: true, activity: "exited", index: 0, issue: undefined });
 			throw err;
 		}
 		this.deliver(id, opts.prompt, "orchestrator", { text: opts.prompt, from: "orchestrator", fromId: this.orchestratorId, at: Date.now() });
@@ -941,6 +945,11 @@ export class Manager implements Orchestrator, PrObserverTarget {
 	 * computed by the observer) is ready for its current head. One attempt per head; a worker in the
 	 * middle of a turn is left to finish first. Failures are reported to the orchestrator, never thrown.
 	 */
+	/** Is a merge of worker `id`'s PR running right now (orch_merge or autoMerge)? */
+	isMerging(id: string): boolean {
+		return this.merging.has(id);
+	}
+
 	async autoMerge(id: string, observed: Gate): Promise<void> {
 		const r = this.get(id);
 		const pr = r?.pr;
