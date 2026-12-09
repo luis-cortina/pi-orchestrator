@@ -67,6 +67,30 @@ export interface PullRequestInfo {
 	reviewDecision: ReviewDecision;
 	/** When this was last observed (ms). */
 	observedAt: number;
+	/** Verdict of the automatic reviewer on `head` (written by the reviewer, read by the merge gate). */
+	autoReview?: { head: string; verdict: "pending" | "approved" | "changes_requested" | "failed"; summary?: string; at: number };
+	/** Merge gate for the exact head `head`: ready when `reasons` is empty (see src/core/merge-gate.ts). */
+	gate?: { head: string; ready: boolean; reasons: string[]; at: number };
+}
+
+/** The automatic reviewer's state for one PR head: pending while a review runs, then its verdict (or failed). */
+export type AutoReviewState = NonNullable<PullRequestInfo["autoReview"]>;
+
+/** Automatic reviewer bookkeeping for the worker's PR (core-internal; reset when the PR url changes). */
+export interface AutoReviewBook {
+	url: string;
+	/** Reviews that reached a verdict on this PR (the round cap counts these). */
+	rounds: number;
+	/** The orchestrator was told the round cap was hit. */
+	capReported?: boolean;
+	/** Failed automatic attempts on head `failedHead` (retried up to a limit). */
+	failedHead?: string;
+	failures?: number;
+	/** Findings not delivered yet (the worker could not take them), for head `heldHead`. */
+	held?: string;
+	heldHead?: string;
+	/** Session file of the latest reviewer session (its transcript). */
+	sessionFile?: string;
 }
 
 /**
@@ -83,10 +107,18 @@ export interface PrFeedbackState {
 	ciProbe?: string;
 	/** Full signature (with log tails) of the last CI nudge sent. */
 	ciSig?: string;
-	/** CI nudges sent for this PR (repair budget). */
-	ciNudges?: number;
-	/** The "CI keeps failing" stuck report was delivered. */
-	ciStuckReported?: boolean;
+	/** Repair nudges (CI, conflict, review) sent for this PR: the shared repair budget. Reset when CI turns green on a new head. */
+	repairs?: number;
+	/** The "repair budget spent" stuck report was delivered. */
+	repairBudgetReported?: boolean;
+	/** Ids of review comments and changes-requested reviews already sent to the worker (bounded). */
+	reviewSent?: string[];
+	/** Head sha the orchestrator was last told the PR is ready to merge on. */
+	readySha?: string;
+	/** The current head and when it was first seen (start of the CI grace period). */
+	headSeen?: { sha: string; at: number };
+	/** Head sha an automatic merge was attempted on (one attempt per head). */
+	autoMergeSha?: string;
 	/** A merge-conflict nudge was sent and not re-armed yet. */
 	conflictSent?: boolean;
 	/** Base-branch head sha the last behind-base nudge was sent for. */
@@ -132,6 +164,8 @@ export interface SessionRecord {
 	pr?: PullRequestInfo;
 	/** PR feedback-loop dedup state (core-internal; the UI can ignore it). */
 	prFeedback?: PrFeedbackState;
+	/** Automatic reviewer bookkeeping (core-internal; the UI reads pr.autoReview instead). */
+	autoReviewBook?: AutoReviewBook;
 	/**
 	 * How the worker runs: "durable" (pi-durable, SQLite store) or "classic" (in-process pi
 	 * AgentSession with a session file). Undefined = classic (records from before the durable runtime).

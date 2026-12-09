@@ -42,6 +42,29 @@ export interface StartOptions {
 	conversationId?: number;
 	/** Durable runtime: rollover backoff carried over from the previous handle (see core/retry.ts). */
 	rolloverRetry?: RetryState;
+	/** Allowlist of the session's tools (built-in and custom) by name; absent = pi's defaults plus `tools`. */
+	toolNames?: string[];
+	/**
+	 * Load nothing from `cwd` or the agent dir into the session: no context files (AGENTS.md, CLAUDE.md),
+	 * skills, prompt templates, themes, SYSTEM.md / APPEND_SYSTEM.md or settings; only appendSystemPrompt.
+	 * For a reviewer, whose cwd is the code under review.
+	 */
+	isolated?: boolean;
+}
+
+/** DefaultResourceLoader options for a session (exported for tests). */
+export function loaderOptions(opts: Pick<StartOptions, "cwd" | "appendSystemPrompt" | "isolated">, agentDir: string) {
+	const base = { cwd: opts.cwd, agentDir, noExtensions: true }; // never load this extension (or any other) recursively
+	if (!opts.isolated) return { ...base, appendSystemPromptOverride: (b: string[]) => [...b, opts.appendSystemPrompt] };
+	return {
+		...base,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+		systemPromptOverride: () => undefined,
+		appendSystemPromptOverride: () => [opts.appendSystemPrompt],
+	};
 }
 
 export interface WorkerHandle {
@@ -123,12 +146,7 @@ export class SdkSessionHost implements SessionHost {
 	async start(opts: StartOptions, onEvent: (e: WorkerEvent) => void): Promise<WorkerHandle> {
 		const sdk = await this.sdk();
 		const { model, runtime } = await this.resolveModel(opts.model);
-		const loader = new sdk.DefaultResourceLoader({
-			cwd: opts.cwd,
-			agentDir: sdk.getAgentDir(),
-			noExtensions: true, // never load this extension (or any other) recursively
-			appendSystemPromptOverride: (base) => [...base, opts.appendSystemPrompt],
-		});
+		const loader = new sdk.DefaultResourceLoader(loaderOptions(opts, sdk.getAgentDir()));
 		await loader.reload();
 		const sessionManager = opts.sessionFile
 			? sdk.SessionManager.open(opts.sessionFile, opts.sessionDir)
@@ -141,6 +159,8 @@ export class SdkSessionHost implements SessionHost {
 			resourceLoader: loader,
 			sessionManager,
 			customTools: opts.tools,
+			...(opts.toolNames ? { tools: opts.toolNames } : {}),
+			...(opts.isolated ? { settingsManager: sdk.SettingsManager.inMemory() } : {}),
 		});
 
 		const history: WorkerEvent[] = [];

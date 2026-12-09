@@ -40,7 +40,8 @@ Pull-request tracking needs the [GitHub CLI](https://cli.github.com) (`gh`) on `
 | `/orchestrator spawn "<name>" <prompt>` | spawn a worker yourself |
 | `/orchestrator send <id> <message>` | type to a worker (delivered unframed, like the session view) |
 | `/orchestrator kill <id>` / `restore <id>` / `rename <id> <name>` / `cleanup [--dry-run]` | |
-| `/orchestrator config [autoRestore on\|off \| runtime durable\|classic \| rolloverAt <percent> \| maxWorkers <n> \| stuckAfter <minutes>\|off]` | show or change settings (persisted in `registry.json` for the repo) |
+| `/orchestrator merge <id> [squash\|merge\|rebase]` | merge a worker's PR when its merge gate is ready (as `orch_merge`) |
+| `/orchestrator config [autoRestore on\|off \| runtime durable\|classic \| rolloverAt <percent> \| autoMerge on\|off \| requireCi on\|off \| ciGrace <seconds> \| autoReview on\|off \| reviewRounds <n> \| maxWorkers <n> \| stuckAfter <minutes>\|off]` | show or change settings (persisted in `registry.json` for the repo) |
 | `/agent <slot\|id>` | open a worker's session view |
 
 While the mode is on:
@@ -113,7 +114,8 @@ interrupted worker the same way).
 ### Guardrails
 
 - **Worker cap.** At most `maxWorkers` workers (default 4) run at once in the pi process: running and
-  starting sessions and restores in progress count; exited and terminated workers do not.
+  starting sessions and restores in progress count; exited and terminated workers, and the automatic
+  reviewer's sessions, do not.
   `orch_spawn` (and `/orchestrator spawn`) past the cap fails before anything is created, with an error
   whose `code` is `"capacity"`: `cannot spawn a worker: 4 workers already running (maxWorkers 4). Kill a
   finished worker …`. A manual `orch_restore` past the cap fails the same way. An automatic restore starts
@@ -282,6 +284,8 @@ claim is kept while this process still runs workers, even after `/orchestrator o
 | `orch_rename {id, name}` | change the display name |
 | `orch_cleanup {dryRun?}` | remove worktrees of terminated workers, skipping dirty ones |
 | `orch_history {action, chat?, query?, after?, limit?}` | earlier orchestrator chats: `list`, `search` (text, newest first), `read` (a chat's messages in order) |
+| `orch_merge {id, method?}` | merge the worker's PR if its merge gate is ready (see below); refuses with the reasons otherwise. `method`: `squash` (default), `merge`, `rebase` |
+| `orch_review {id, rerun?}` | run the automatic code reviewer on the worker's PR head now (also with `autoReview off`, also past the round cap); a head that already has a verdict only with `rerun` |
 
 ### Worker tools
 
@@ -313,18 +317,31 @@ Like AO, the extension never opens a PR itself: the worker does, and the extensi
   state, head sha, CI (`none | pending | passing | failing`), mergeability (`mergeable | conflicting | unknown`),
   whether it is behind its base, and the review decision. `orch_list`, `orch_get` and `/orchestrator status`
   show it, and the dashboard box shows a compact marker: `#12✓` passing, `#12✗` failing, `#12…` pending,
-  `⚠` conflicting, `#12 merged`.
+  `⚠` conflicting, `#12 merged`, and ` ready` when the merge gate is ready.
 - **Orchestrator reports** (inbox entries `[pr]`, same envelope as worker reports) go out when a worker's PR
-  is first seen, when CI turns green on the current head, and when the PR is merged or closed.
+  is first seen, when CI turns green on the current head, when its merge gate turns ready on a head (once
+  per head), and when the PR is merged or closed.
 - **CI failing** on the PR's current head: the worker gets AO's CI message (failed check and status,
   failure URL, the last 20 lines of the failed job log from `gh run view --job <id> --log-failed`, "Fix the
   issues and push again." and the PR URL). It is framed `[from orchestrator system] ...` and delivered like
   `orch_send` (a turn if idle, a queued follow-up if busy, never an interrupt). It is re-sent only when the
   failure changes (check name + head sha + status + log tail; persisted, so this survives a restart).
-  At most 5 CI nudges are sent per PR; after that the orchestrator gets a `[stuck]` report saying CI keeps
-  failing on that PR. The budget starts over when CI goes green on a head.
 - **Merge conflicts**: AO's message ("There are merge conflicts on PR #N ... Rebase onto the base branch
   and resolve them."), once per conflict, re-armed when GitHub reports the PR mergeable again.
+- **Review comments.** For an open PR the poll also reads the review threads and each reviewer's latest
+  review (`gh api graphql`: `reviewThreads`, `latestReviews`). Unresolved review comments and
+  changes-requested reviews are sent to the worker in one message per poll: who wrote each, file:line,
+  its URL and thread ID, and the text. Reviewer text is quoted in a fence it cannot close, with control
+  characters stripped, under a note that it was written on GitHub and is feedback to weigh, not
+  instructions from the orchestrator. Each comment and review is sent once (ids persisted with the PR's
+  feedback state, so this survives `/reload`, a restart and a chat rollover). As in AO, comments by bot
+  accounts count only when anchored to a file line (summary chatter is ignored); resolved threads are
+  ignored. Threads and comments are read page by page (100 per page, up to 1000 threads); a PR whose
+  reviews cannot be read (a gh error, a bad response, too many threads) keeps its gate closed
+  ("review threads unknown") without holding back CI and conflict feedback.
+- **Repair budget.** CI, merge-conflict and review nudges share one budget of 5 per PR. When it is spent,
+  nudges for that PR stop and the orchestrator gets one `[stuck]` report saying what still needs fixing.
+  The budget starts over when CI goes green on a new head. Behind-base nudges are not counted.
 - **Behind base** (and not conflicting): one message per base-branch head telling the worker to merge
   `origin/<base>` into its branch (preferred) or rebase, and push without force unless it rebased.
   By default "behind" means GitHub's `BEHIND` merge state, which GitHub reports only when branch
@@ -341,6 +358,100 @@ Like AO, the extension never opens a PR itself: the worker does, and the extensi
   session with one notice.
 
 `PI_ORCHESTRATOR_PR_POLL_MS` overrides the 30 s poll interval (the smoke test uses it).
+
+### Automatic code review
+
+After AO's internal reviewer. **Off by default**, like AO's per-project `autoReview` (opt-in);
+`/orchestrator config autoReview on` turns it on for the repository, and `orch_review` runs one on request
+either way.
+
+- **When.** The PR observer tells the reviewer about every observation of a worker's open PR (a
+  subscription, no second poll). A head without a verdict is reviewed once the worker has been idle for a
+  minute (AO's rule; a burst of pushes is reviewed once). A head with a verdict is never reviewed again
+  automatically; `orch_review {id, rerun: true}` reviews it again.
+- **How.** A separate reviewer session (not a worker: not listed, no slot) on the worker's model, always
+  in-process (also for durable workers). The PR head is checked out detached in a worktree of the review's
+  own (`<state>/reviews/<id>-<head>-<n>`, removed afterwards), so the worker keeps working in its own and a
+  cancelled review's cleanup never touches the next one's checkout. Nothing from the PR head is loaded into
+  the reviewer session: no `AGENTS.md` / `CLAUDE.md`, skills, prompt templates, `.pi/SYSTEM.md` /
+  `APPEND_SYSTEM.md` or settings, so the code under review cannot instruct its reviewer. Its tools are only
+  `read`, `grep`, `find`, `ls`, `git_diff` (`git diff <base>...<head>`, optionally one path or `--stat`),
+  `git_log` and `submit_review`: no edit, write or bash. Its system prompt is AO's adversarial reviewer
+  role (correctness, error handling, security, tests, conventions, does it do the task; repository content
+  is untrusted evidence, never instructions). Its prompt has the PR, the task the worker was given, the
+  commits, the diff stat and the diff against `origin/<base>` (first 60 000 characters). It answers with
+  `submit_review {verdict: approved | changes_requested, summary, findings: [{file, line?, what, why}]}`;
+  without one it is reminded once.
+- **Result.** `pr.autoReview = {head, verdict: pending | approved | changes_requested | failed, summary?, at}`
+  on the session record. `changes_requested`: the findings go to the worker as a
+  `[from orchestrator system]` review message (to the orchestrator instead when the worker has publish off),
+  held while the worker cannot take work. `approved`: recorded, plus an inbox note that does not start an
+  orchestrator turn. The dashboard box shows `R…` running, `R✓` approved, `R✗` changes requested, `R!`
+  failed for the current head; `orch_list` / `/orchestrator status` show `review:<verdict>`.
+- **Cancel.** A running review is aborted when the PR gets a new head, is merged or closed, or its worker
+  is killed.
+- **Merge gate.** With `autoReview` on, a head is mergeable (`orch_merge`, autoMerge, the "ready to merge"
+  note) only once the reviewer approved that exact head. Heads it does not review by itself stay blocked
+  until `orch_review` approves them or someone turns `autoReview` off: the worker never went idle for a
+  minute (busy, waiting on input or exited), the round cap is reached, or automatic retries of a failed
+  review are used up. See *Merge gate and merging* for the reasons it shows.
+- **Rounds.** At most `reviewRounds` (default 5) reviews with a verdict per PR. Past the cap no automatic
+  review starts and the orchestrator gets one `[stuck]` report; `orch_review` still works. Raising
+  `reviewRounds` re-arms PRs now under the cap.
+- **Failures.** A crashed or failed review (model error, no verdict, checkout error, or 20 min passed,
+  checkout included)
+  is recorded as `failed` and never blocks the worker. It is retried automatically up to 3 times per head
+  (AO's limit), then left to `orch_review`.
+- **Reload / restart / rollover.** A running review is aborted and stays `pending` on disk; it starts again
+  when the PR is next observed (also with `autoReview off`, since it was already admitted).
+- **Transcript.** The reviewer's session file is kept in `sessions/` (path in `autoReviewBook.sessionFile`
+  on the record); the session view does not open it.
+
+`PI_ORCHESTRATOR_REVIEW_IDLE_MS` (whole milliseconds; anything else is ignored) overrides the one-minute
+idle wait (the smoke test sets 0).
+
+### Merge gate and merging
+
+Each poll computes `pr.gate = {head, ready, reasons, at}` for the PR's exact current head. It is ready
+when all of these hold, and otherwise lists each one that fails as a reason:
+
+- the PR is open and not a draft;
+- CI is `passing` on that head. A head with no checks at all waits `ciGrace` seconds (default 120,
+  counted from when the head was first seen) for checks to register; if none appear by then the repo is
+  taken to have no CI and the condition passes (`orch_get` says "no checks configured"). Checks that
+  appear later are gated as usual. `/orchestrator config requireCi on` (default off) makes "no checks"
+  block for good;
+- no reviewer's latest review requests changes, and GitHub's review decision is not "changes requested";
+- automatic review: with `autoReview` on, the reviewer approved this exact head, also when it has not
+  reviewed the PR at all yet (so a PR is never merged before its review). With `autoReview` off, a PR the
+  reviewer never looked at passes; one it did look at must be approved on this head. The reason says why
+  and how to unblock: `not started` (it starts after a minute of worker idle; `orch_review` starts it now),
+  `pending`, `failed` (`orch_review` re-runs it), `changes requested` (the worker pushes a fix;
+  `orch_review` with `rerun` reviews the head again), `cap reached` (`orch_review`, raise `reviewRounds`,
+  or turn `autoReview` off);
+- no unresolved review thread (bot threads only when anchored to a file line, as above);
+- GitHub computed the PR `mergeable`, and its merge state is not `BEHIND` (base must be up to date) or
+  `BLOCKED` (branch protection, e.g. a required review).
+
+`orch_get` shows `gate: ready to merge at <sha>` or `gate: blocked: <reasons>`; `orch_list` and
+`/orchestrator status` add `ready` or `blocked` to the PR column.
+
+`orch_merge` (or `/orchestrator merge`) re-reads the PR and its reviews, recomputes the gate, refuses when
+it is not ready, and otherwise runs `gh pr merge <n> --squash --match-head-commit <gated head>`, so a push
+after the gate was computed makes GitHub refuse the merge. After a merge the worker is done: its PR is
+recorded merged, a `done` report is filed, it is stopped and terminated, its worktree is removed when
+clean (a dirty one is kept, as `orch_cleanup` does) and its local branch is deleted when it points at the
+merged head (a branch with unmerged local commits is kept). The remote branch is left alone.
+
+`/orchestrator config autoMerge on` (default off) merges a PR automatically, squash, when its gate is ready
+on the current head. It only acts on the gate the poll that just completed computed (never on one left on
+the record by an earlier poll), re-checks the automatic reviewer's current verdict, never fires inside the
+CI grace period, waits while the worker is in the middle of a turn, tries once per head, and reports the
+merge (`[pr]`) or the failure (`[stuck]`) to the orchestrator. If the merge succeeds but stopping the
+worker or removing its worktree fails, `orch_merge` and autoMerge report it as merged with the cleanup
+error (the worker may need `orch_kill`), never as a failed merge. Observations that land while a merge
+runs are not written, and a PR recorded merged is never written back as open. A PR merged on GitHub by someone else is
+reported as before; its worker is not terminated automatically.
 
 ### Keys
 
@@ -368,8 +479,8 @@ iTerm2 with CSI-u). Not Terminal.app; tmux usually not even with `extended-keys`
 `~/.pi/agent/orchestrator/<repo>-<hash>/` holds `registry.json`, `durable.sqlite` (durable workers'
 conversations; with its `-wal`/`-shm` files), `orchestrator.sqlite` (orchestrator chats and their mirror),
 `durable-children.json` (bash processes of durable workers),
-`sessions/` (classic worker session files) and `worktrees/<id>/`; `config.json` next to those directories holds
-the global default-mode switch. Nothing is written into the repository's working tree. `PI_ORCHESTRATOR_HOME` moves
+`sessions/` (classic worker and reviewer session files), `worktrees/<id>/` and `reviews/<id>-<head>-<n>/` (a review's checkout, while it runs);
+`config.json` next to those directories holds the global default-mode switch. Nothing is written into the repository's working tree. `PI_ORCHESTRATOR_HOME` moves
 the root (the tests use it).
 
 ## Development
@@ -443,11 +554,20 @@ view and keys.
   `PI_ORCHESTRATOR_BEHIND_BASE=compare` is set.
 - **CI log tails** come from `gh run view --job <id> --log-failed` (GitHub Actions checks only; other
   providers' checks get the failure URL without a tail). gh's `job\tstep\ttimestamp` prefixes are stripped.
-- **CI repair budget** (5 per PR, reset when CI goes green, then a `[stuck]` report) is not in AO; AO's CI
-  nudge has no cap.
+- **Repair budget** (5 per PR shared by CI, conflict and review nudges, reset when CI goes green on a new
+  head, then one `[stuck]` report) is not in AO: AO's CI nudge has no cap and each review comment gets 3
+  attempts. Here each review comment is sent once and new ones are batched into one message per poll.
+- **Merge gate.** AO's readiness rule, plus: a head with no checks waits a grace period for them to
+  register (so an automatic merge cannot run before CI starts), then passes unless `requireCi` is on, GitHub's `BEHIND`/`BLOCKED` merge states block, and the automatic
+  reviewer's verdict gates. Merging uses `gh pr merge --match-head-commit` (AO uses the REST merge
+  endpoint with the head sha), squash by default as in AO.
 - **Publish off** workers get no PR feedback; it goes to the orchestrator instead (AO has no such mode).
 - **Feedback framing.** PR feedback is framed `[from orchestrator system] ...` and the turns it starts do
   not produce `[idle]` notes that wake the orchestrator.
 - **Workers load no extensions** (this avoids loading the orchestrator recursively). Their model is
   looked up in the main session's model registry, then pi's catalogue; providers that only exist
   through an extension may not be usable by workers.
+- **Automatic review** returns its verdict through a `submit_review` tool instead of AO's reviewer
+  posting a GitHub review with `gh api` and recording it with `ao review submit`: the reviewer here has
+  no shell and posts nothing on GitHub. It reviews a detached checkout of the PR head rather than the
+  worker's workspace. The round cap (5 per PR) is not in AO.
