@@ -270,6 +270,19 @@ async function main(): Promise<number> {
 			rpc.notifications().at(-1),
 		);
 
+		// worker cap: with maxWorkers 1 and one worker running, a second spawn is refused before anything is created
+		await rpc.send({ type: "prompt", message: "/orchestrator config maxWorkers 1" });
+		await rpc.waitFor((r) => r.type === "extension_ui_request" && /^maxWorkers 1$/.test(r.message ?? ""), 15_000, "maxWorkers set");
+		await rpc.send({ type: "prompt", message: '/orchestrator spawn "over the cap" print hello' });
+		const refused = await rpc.waitFor(
+			(r) => r.type === "extension_ui_request" && /cannot spawn a worker|spawned/.test(r.message ?? ""),
+			30_000,
+			"the capped spawn's answer",
+		);
+		check("a spawn past maxWorkers is refused", /cannot spawn a worker: 1 worker already running \(maxWorkers 1\)/.test(refused.message ?? ""), refused.message);
+		const regCap = JSON.parse(readFileSync(join(home, keyDir!, "registry.json"), "utf8"));
+		check("nothing created for the refused spawn", regCap.sessions.length === 1 && regCap.settings?.maxWorkers === 1, JSON.stringify(regCap.settings));
+
 		// kill: clean worktree removed, branch kept
 		await rpc.send({ type: "prompt", message: `/orchestrator kill ${w.id}` });
 		await rpc.waitFor((r) => r.type === "extension_ui_request" && /terminated/.test(r.message ?? ""), 30_000, "kill notification");
