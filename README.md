@@ -342,6 +342,11 @@ either way.
   failed for the current head; `orch_list` / `/orchestrator status` show `review:<verdict>`.
 - **Cancel.** A running review is aborted when the PR gets a new head, is merged or closed, or its worker
   is killed.
+- **Merge gate.** With `autoReview` on, a head is mergeable (`orch_merge`, autoMerge, the "ready to merge"
+  note) only once the reviewer approved that exact head. Heads it does not review by itself stay blocked
+  until `orch_review` approves them or someone turns `autoReview` off: the worker never went idle for a
+  minute (busy, waiting on input or exited), the round cap is reached, or automatic retries of a failed
+  review are used up. See *Merge gate and merging* for the reasons it shows.
 - **Rounds.** At most `reviewRounds` (default 5) reviews with a verdict per PR. Past the cap no automatic
   review starts and the orchestrator gets one `[stuck]` report; `orch_review` still works. Raising
   `reviewRounds` re-arms PRs now under the cap.
@@ -369,7 +374,13 @@ when all of these hold, and otherwise lists each one that fails as a reason:
   appear later are gated as usual. `/orchestrator config requireCi on` (default off) makes "no checks"
   block for good;
 - no reviewer's latest review requests changes, and GitHub's review decision is not "changes requested";
-- when the automatic reviewer has recorded a verdict (`pr.autoReview`), it approved this head;
+- automatic review: with `autoReview` on, the reviewer approved this exact head, also when it has not
+  reviewed the PR at all yet (so a PR is never merged before its review). With `autoReview` off, a PR the
+  reviewer never looked at passes; one it did look at must be approved on this head. The reason says why
+  and how to unblock: `not started` (it starts after a minute of worker idle; `orch_review` starts it now),
+  `pending`, `failed` (`orch_review` re-runs it), `changes requested` (the worker pushes a fix;
+  `orch_review` with `rerun` reviews the head again), `cap reached` (`orch_review`, raise `reviewRounds`,
+  or turn `autoReview` off);
 - no unresolved review thread (bot threads only when anchored to a file line, as above);
 - GitHub computed the PR `mergeable`, and its merge state is not `BEHIND` (base must be up to date) or
   `BLOCKED` (branch protection, e.g. a required review).

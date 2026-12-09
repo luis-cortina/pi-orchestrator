@@ -61,6 +61,8 @@ export interface PrObserverTarget {
 	remoteBranchSha(branch: string): Promise<string | undefined>;
 	/** requireCi / ciGraceSec settings for the merge gate (default: not required, 120 s grace). */
 	ciPolicy?(): Omit<CiPolicy, "headSeenAt">;
+	/** The automatic-review part of the gate policy for this worker's PR (autoReview setting, round cap). */
+	reviewPolicy?(r: SessionRecord): Pick<CiPolicy, "autoReview" | "reviewCapped">;
 	/**
 	 * After an observation that completed: merge the PR if autoMerge is on and `gate`, the gate this
 	 * observation just computed, is ready (never throws).
@@ -332,7 +334,7 @@ export class PrObserver {
 			if (r.pr?.url === next.url && r.pr.autoReview) next.autoReview = r.pr.autoReview;
 			const headSeen = next.headSha && fb.headSeen?.sha !== next.headSha ? { sha: next.headSha, at: now } : fb.headSeen;
 			if (next.state === "open") {
-				const gate = computeGate(next, gpr, review, now, { ...t.ciPolicy?.(), headSeenAt: headSeen?.at });
+				const gate = computeGate(next, gpr, review, now, { ...t.ciPolicy?.(), ...t.reviewPolicy?.(r), headSeenAt: headSeen?.at });
 				next.gate = sameGate(gate, r.pr?.gate) ? r.pr!.gate : gate;
 			}
 			pr = next;

@@ -25,6 +25,37 @@ export interface CiPolicy {
 	graceSec?: number;
 	/** When the current head was first seen; unknown = just now. */
 	headSeenAt?: number;
+	/** The autoReview setting is on: a head passes only with the automatic reviewer's approval of it. */
+	autoReview?: boolean;
+	/** This PR used up its automatic review rounds (reviewRounds): a new head is not reviewed automatically. */
+	reviewCapped?: boolean;
+}
+
+/**
+ * Why the automatic reviewer's state blocks `head`, with how to unblock it; undefined when it does not.
+ * With autoReview on, only an "approved" verdict for this exact head passes, also when there is no record
+ * yet (the review has not started: the worker is not idle yet, has exited, or the round cap is reached).
+ * With autoReview off, a PR the reviewer never looked at is not blocked; one it did look at must be
+ * approved on this head (orch_review reviews it).
+ */
+export function autoReviewReason(
+	ar: PullRequestInfo["autoReview"],
+	head: string,
+	p: Pick<CiPolicy, "autoReview" | "reviewCapped">,
+): string | undefined {
+	const sha = short(head);
+	if (!ar && !p.autoReview) return undefined;
+	const own = ar && ar.head === head ? ar : undefined;
+	if (!own) {
+		if (!p.autoReview) return `automatic review has not reviewed ${sha} (orch_review reviews it)`;
+		if (p.reviewCapped)
+			return `automatic review cap reached on ${sha} (orch_review reviews it; or raise reviewRounds or turn autoReview off)`;
+		return `automatic review not started on ${sha} (it starts once the worker has been idle a minute; orch_review starts it now, or turn autoReview off)`;
+	}
+	if (own.verdict === "approved") return undefined;
+	if (own.verdict === "pending") return `automatic review pending on ${sha} (wait for its verdict)`;
+	if (own.verdict === "failed") return `automatic review failed on ${sha} (orch_review re-runs it)`;
+	return `automatic review changes requested on ${sha} (the worker addresses it and pushes; orch_review with rerun reviews this head again)`;
 }
 
 /** AO's IsActionableReviewComment: unresolved, and from a human or anchored to a file line (bot chatter is not). */
@@ -69,9 +100,8 @@ export function computeGate(
 	const requested = feedback ? changesRequested(feedback) : [];
 	if (requested.length) reasons.push(`changes requested by ${requested.map((r) => `@${clean(r.author) || "unknown"}`).join(", ")}`);
 	else if (pr.reviewDecision === "changes_requested") reasons.push("changes requested");
-	const ar = pr.autoReview;
-	if (ar && (ar.head !== head || ar.verdict !== "approved"))
-		reasons.push(ar.head !== head ? `automatic review has not reviewed ${short(head)}` : `automatic review ${ar.verdict.replace("_", " ")} on ${short(head)}`);
+	const review = autoReviewReason(pr.autoReview, head, ci);
+	if (review) reasons.push(review);
 	if (!feedback) reasons.push("review threads unknown");
 	else {
 		const n = unresolvedThreads(feedback).length;

@@ -373,7 +373,7 @@ async function main(): Promise<number> {
 				const g = reg2().pr?.gate;
 				if (!g || g.head !== head2) return undefined;
 				if (reviewed.verdict === "approved") return g.ready === true ? g : undefined;
-				return g.ready === false && g.reasons?.includes(want) ? g : undefined;
+				return g.ready === false && g.reasons?.some((x: string) => x.startsWith(want)) ? g : undefined;
 			},
 			60_000,
 			`the merge gate to match the ${reviewed.verdict} verdict`,

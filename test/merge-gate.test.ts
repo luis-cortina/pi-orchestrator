@@ -109,10 +109,10 @@ test("gate: ready only when every condition holds; each failing condition is a r
 	// the automatic reviewer, when it has a verdict
 	const head = "a".repeat(40);
 	assert.deepEqual(reasons({}, empty(), { head, verdict: "approved", at: 1 }), []);
-	assert.deepEqual(reasons({}, empty(), { head, verdict: "pending", at: 1 }), ["automatic review pending on aaaaaaa"]);
-	assert.deepEqual(reasons({}, empty(), { head, verdict: "changes_requested", at: 1 }), ["automatic review changes requested on aaaaaaa"]);
-	assert.deepEqual(reasons({}, empty(), { head, verdict: "failed", at: 1 }), ["automatic review failed on aaaaaaa"]);
-	assert.deepEqual(reasons({}, empty(), { head: "b".repeat(40), verdict: "approved", at: 1 }), ["automatic review has not reviewed aaaaaaa"], "an approval of another head does not count");
+	assert.deepEqual(reasons({}, empty(), { head, verdict: "pending", at: 1 }), ["automatic review pending on aaaaaaa (wait for its verdict)"]);
+	assert.deepEqual(reasons({}, empty(), { head, verdict: "changes_requested", at: 1 }), ["automatic review changes requested on aaaaaaa (the worker addresses it and pushes; orch_review with rerun reviews this head again)"]);
+	assert.deepEqual(reasons({}, empty(), { head, verdict: "failed", at: 1 }), ["automatic review failed on aaaaaaa (orch_review re-runs it)"]);
+	assert.deepEqual(reasons({}, empty(), { head: "b".repeat(40), verdict: "approved", at: 1 }), ["automatic review has not reviewed aaaaaaa (orch_review reviews it)"], "an approval of another head does not count");
 
 	// summary for orch_get
 	pr.gate = computeGate(pr, g, cr, 5);
@@ -371,7 +371,7 @@ test("gate: persisted per head, orchestrator told once per ready head; autoRevie
 		s.h.registry.update(s.id, { pr: { ...r.pr!, autoReview: { head: s.head, verdict: "changes_requested", summary: "nope", at: 1 } } });
 		await s.poll();
 		assert.equal(s.h.m.get(s.id)?.pr?.autoReview?.verdict, "changes_requested");
-		assert.deepEqual(s.h.m.get(s.id)?.pr?.gate?.reasons, [`automatic review changes requested on ${s.head.slice(0, 7)}`]);
+		assert.deepEqual(s.h.m.get(s.id)?.pr?.gate?.reasons, [`automatic review changes requested on ${s.head.slice(0, 7)} (the worker addresses it and pushes; orch_review with rerun reviews this head again)`]);
 		assert.match(
 			(
 				(await orchestratorTools(() => s.h.m)
@@ -708,7 +708,7 @@ test("autoReview written during the gh calls is kept, and autoMerge honours it",
 		assert.equal(s.gh.count("merge"), 0, "the gate computed from the stale snapshot does not merge");
 		s.gh.onReviews = undefined;
 		await s.poll();
-		assert.deepEqual(s.h.m.get(s.id)?.pr?.gate?.reasons, [`automatic review changes requested on ${s.head.slice(0, 7)}`]);
+		assert.deepEqual(s.h.m.get(s.id)?.pr?.gate?.reasons, [`automatic review changes requested on ${s.head.slice(0, 7)} (the worker addresses it and pushes; orch_review with rerun reviews this head again)`]);
 	} finally {
 		s.h.cleanup();
 	}

@@ -69,10 +69,10 @@ interface Setup extends Harness {
 }
 
 async function setup(
-	opts: { publish?: boolean; autoReview?: boolean; idleMs?: number; h?: Harness; rounds?: number; timeoutMs?: number } = {},
+	opts: { publish?: boolean; autoReview?: boolean; idleMs?: number; h?: Harness; rounds?: number; timeoutMs?: number; gh?: FakeGh } = {},
 ): Promise<Setup> {
-	const h = opts.h ?? (await harness());
-	const gh = new FakeGh();
+	const gh = opts.gh ?? new FakeGh();
+	const h = opts.h ?? (await harness({ gh }));
 	const obs = new PrObserver({ target: h.m, gh, notice: () => {}, schedule: () => () => {}, now: () => 1000 });
 	const rhost = new FakeHost();
 	const git = new FakeGit();
@@ -668,14 +668,14 @@ test("merge gate reads the reviewer end to end: changes_requested blocks it, app
 		await s.observe(HEAD1, green); // the review of HEAD1 starts after this observation
 		await s.observe(HEAD1, green);
 		assert.equal(gate().ready, false, "blocked while the review runs");
-		assert.deepEqual(gate().reasons, ["automatic review pending on aaaaaaa"]);
+		assert.deepEqual(gate().reasons, ["automatic review pending on aaaaaaa (wait for its verdict)"]);
 		await submit(s, changes);
 		s.worker().finish();
 		await s.observe(HEAD1, green);
 		assert.equal(s.state()?.verdict, "changes_requested", "the observation kept the verdict");
 		assert.equal(gate().head, HEAD1);
 		assert.equal(gate().ready, false);
-		assert.deepEqual(gate().reasons, ["automatic review changes requested on aaaaaaa"]);
+		assert.deepEqual(gate().reasons, ["automatic review changes requested on aaaaaaa (the worker addresses it and pushes; orch_review with rerun reviews this head again)"]);
 
 		s.rv.review(s.id, true); // same head, reviewed again
 		await submit(s, approve);
@@ -691,6 +691,74 @@ test("merge gate reads the reviewer end to end: changes_requested blocks it, app
 		assert.match(gate().reasons.join(), /automatic review (pending|has not reviewed) on ccccccc|has not reviewed ccccccc/);
 	} finally {
 		s.rv.stop();
+		s.cleanup();
+	}
+});
+
+test("gate with autoReview on: the first head is not mergeable before the reviewer approved it (real idle wait); autoMerge waits", async () => {
+	const gh = new FakeGh();
+	const s = await setup({ idleMs: 60_000, gh });
+	const green = { statusCheckRollup: [passing()] };
+	const gate = () => s.m.get(s.id)!.pr!.gate!;
+	try {
+		s.m.setAutoMerge(true);
+		s.clock.now = Date.now(); // the worker just pushed and went idle: no review yet
+		await s.observe(HEAD1, green);
+		await s.observe(HEAD1, green);
+		assert.equal(s.rv.isRunning(s.id), false);
+		assert.equal(s.state(), undefined, "no review record yet");
+		assert.equal(gate().ready, false);
+		assert.deepEqual(gate().reasons, [
+			"automatic review not started on aaaaaaa (it starts once the worker has been idle a minute; orch_review starts it now, or turn autoReview off)",
+		]);
+		assert.equal(gh.merges.length, 0, "autoMerge does not merge an unreviewed head");
+		assert.ok(!s.inbox().some((t) => /ready to merge/.test(t)));
+		await assert.rejects(s.m.merge(s.id), /not ready to merge at aaaaaaa: automatic review not started/);
+
+		s.clock.now = Date.now() + 120_000; // a minute of idle: the review starts
+		await s.observe(HEAD1, green);
+		assert.ok(s.rv.isRunning(s.id));
+		await s.observe(HEAD1, green);
+		assert.equal(gh.merges.length, 0, "not while it runs");
+		await submit(s, approve);
+		await s.observe(HEAD1, green);
+		assert.deepEqual(gh.merges, [[7, HEAD1, "squash"]], "approved on this head: autoMerge merges it");
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("gate with autoReview off: a PR the reviewer never looked at passes as before", async () => {
+	const s = await setup({ idleMs: 60_000, autoReview: false });
+	try {
+		s.clock.now = Date.now();
+		await s.observe(HEAD1, { statusCheckRollup: [passing()] });
+		await s.observe(HEAD1, { statusCheckRollup: [passing()] });
+		assert.equal(s.state(), undefined);
+		assert.equal(s.m.get(s.id)!.pr!.gate!.ready, true);
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("gate: a head past the round cap stays blocked until orch_review approves it", async () => {
+	const s = await setup({ rounds: 1 });
+	const green = { statusCheckRollup: [passing()] };
+	try {
+		await s.observe(HEAD1, green);
+		await submit(s, approve);
+		s.worker().finish();
+		await s.observe(HEAD2, green);
+		await s.observe(HEAD2, green);
+		assert.equal(s.rv.isRunning(s.id), false, "past the cap: not reviewed automatically");
+		assert.deepEqual(s.m.get(s.id)!.pr!.gate!.reasons, [
+			"automatic review cap reached on ccccccc (orch_review reviews it; or raise reviewRounds or turn autoReview off)",
+		]);
+		s.rv.review(s.id);
+		await submit(s, approve);
+		await s.observe(HEAD2, green);
+		assert.equal(s.m.get(s.id)!.pr!.gate!.ready, true);
+	} finally {
 		s.cleanup();
 	}
 });

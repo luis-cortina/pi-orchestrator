@@ -7,7 +7,8 @@ import type { InterruptedState, Orchestrator, PullRequestInfo, OrchestratorChang
 import type { SessionHost, StartOptions, WorkerEvent, WorkerHandle } from "./host.ts";
 import type { Inbox, InboxEntry } from "./inbox.ts";
 import { type GhClient, type MergeMethod, pickPr, toPrInfo } from "./gh.ts";
-import { CI_GRACE_SEC, computeGate, type Gate } from "./merge-gate.ts";
+import { REVIEW_ROUNDS_DEFAULT } from "./auto-review.ts";
+import { autoReviewReason, CI_GRACE_SEC, computeGate, type Gate } from "./merge-gate.ts";
 import { type PrObserverTarget, prIdentity } from "./pr-observer.ts";
 import { continuationMessage, interruptionCause, OWN_SWITCH, workerPrompt } from "./prompts.ts";
 import { type Registry, ROLLOVER_MAX, ROLLOVER_MIN, ROLLOVER_WARN_POINTS, validateName } from "./registry.ts";
@@ -675,6 +676,14 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		return { requireCi: !!st.requireCi, graceSec: st.ciGraceSec ?? CI_GRACE_SEC };
 	}
 
+	/** Merge-gate automatic-review policy for worker `r`'s PR (PrObserverTarget). */
+	reviewPolicy(r: SessionRecord): { autoReview: boolean; reviewCapped: boolean } {
+		const st = this.d.registry.settings;
+		const b = r.autoReviewBook;
+		const capped = !!b && b.url === r.pr?.url && b.rounds >= (st.reviewRounds ?? REVIEW_ROUNDS_DEFAULT);
+		return { autoReview: !!st.autoReview, reviewCapped: capped };
+	}
+
 	/** requireCi: a PR with no CI checks never passes the merge gate (persisted with the registry). */
 	setRequireCi(on: boolean): void {
 		this.ensureOwner();
@@ -715,7 +724,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		if (r.pr.autoReview) pr.autoReview = r.pr.autoReview;
 		const feedback = pr.state === "open" ? await gh.reviewFeedback(reg.repoRoot, gpr) : undefined;
 		const seen = r.prFeedback?.url === pr.url && r.prFeedback.headSeen?.sha === pr.headSha ? r.prFeedback.headSeen.at : undefined;
-		pr.gate = computeGate(pr, gpr, feedback, now, { ...this.ciPolicy(), headSeenAt: seen });
+		pr.gate = computeGate(pr, gpr, feedback, now, { ...this.ciPolicy(), ...this.reviewPolicy(r), headSeenAt: seen });
 		this.updatePr(id, { pr });
 		if (!pr.gate.ready) throw new Error(`${prIdentity(pr)} is not ready to merge at ${pr.headSha.slice(0, 7)}: ${pr.gate.reasons.join("; ")}`);
 		return this.finishMerge(id, pr.gate.head, method);
@@ -735,8 +744,7 @@ export class Manager implements Orchestrator, PrObserverTarget {
 		// only the gate this poll just computed counts, never one left on the record by an earlier poll
 		if (!observed.ready || observed.head !== g.head) return;
 		// the automatic reviewer may have written a verdict while the poll ran: it must approve this head
-		const ar = pr.autoReview;
-		if (ar && (ar.head !== g.head || ar.verdict !== "approved")) return;
+		if (autoReviewReason(pr.autoReview, g.head, this.reviewPolicy(r))) return;
 		if (r.prFeedback?.url !== pr.url || r.prFeedback.autoMergeSha === g.head) return;
 		if (r.activity === "active" || r.activity === "starting") return; // let it finish its turn first
 		this.d.registry.update(id, { prFeedback: { ...r.prFeedback, autoMergeSha: g.head } });
