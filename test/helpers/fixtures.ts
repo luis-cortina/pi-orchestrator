@@ -176,6 +176,8 @@ export async function harness(
 		restoreConcurrency?: number;
 		/** A fake durable host (FakeHost({durable: true})); absent = classic only. */
 		durableHost?: FakeHost;
+		/** gh for merging (orch_merge / autoMerge). */
+		gh?: import("../../src/core/gh.ts").GhClient;
 	} = {},
 ): Promise<Harness> {
 	const t = opts.at ?? tempRepo();
@@ -197,6 +199,7 @@ export async function harness(
 		restoreStaggerMs: 0,
 		durableHost: opts.durableHost,
 		notice: (text) => notices.push(text),
+		gh: opts.gh,
 	});
 	return { m, host, durableHost: opts.durableHost, notices, registry, delivered, orch, repo: t.repo, home: t.home, cleanup: t.cleanup };
 }

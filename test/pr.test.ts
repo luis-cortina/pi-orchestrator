@@ -43,8 +43,8 @@ interface Setup extends Harness {
 }
 
 async function setup(h?: Harness, opts: { behindBaseCompare?: boolean; publish?: boolean } = {}): Promise<Setup> {
-	h ??= await harness();
 	const gh = new FakeGh();
+	h ??= await harness({ gh });
 	const clock = new ManualClock();
 	const notices: string[] = [];
 	const obs = new PrObserver({
@@ -222,15 +222,15 @@ test("discovery: only pushed branches are looked up; PR persisted; orchestrator 
 		assert.equal(s.m.get(s.id)?.pr?.ci, "passing");
 
 		// status surfaces
-		assert.equal(prSummary(s.m.get(s.id)?.pr), "#7 ci:passing mergeable");
+		assert.equal(prSummary(s.m.get(s.id)?.pr), "#7 ci:passing mergeable ready");
 		assert.match(formatTable(s.m.list()), /pr\s+last report/);
-		assert.match(formatTable(s.m.list()), /#7 ci:passing mergeable/);
+		assert.match(formatTable(s.m.list()), /#7 ci:passing mergeable ready/);
 		const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
-		assert.equal(prText(theme, s.m.get(s.id)!), "#7✓");
-		assert.equal(prText(theme, { ...s.m.get(s.id)!, pr: { ...s.m.get(s.id)!.pr!, ci: "failing", mergeable: "conflicting" } }), "#7✗⚠");
+		assert.equal(prText(theme, s.m.get(s.id)!), "#7✓ ready");
+		assert.equal(prText(theme, { ...s.m.get(s.id)!, pr: { ...s.m.get(s.id)!.pr!, ci: "failing", mergeable: "conflicting", gate: undefined } }), "#7✗⚠");
 		const get = orchestratorTools(() => s.m).find((t) => t.name === "orch_get")!;
 		const out = await get.execute("c", { id: s.id }, undefined, undefined, undefined as never);
-		assert.match((out.content[0] as { text: string }).text, /pr: #7 ci:passing mergeable https:\/\/github.com\/o\/r\/pull\/7/);
+		assert.match((out.content[0] as { text: string }).text, /pr: #7 ci:passing mergeable ready https:\/\/github.com\/o\/r\/pull\/7\ngate: ready to merge at aaaaaaa/);
 	} finally {
 		s.cleanup();
 	}
@@ -242,7 +242,10 @@ test("CI green: told once per head sha; merged and closed are reported", async (
 		s.push();
 		s.gh.prs[BRANCH] = [ghPr({ statusCheckRollup: [passing()] })];
 		await s.poll();
-		assert.match(s.inbox()[0], /opened: .* \(CI passing, mergeable\)\nCI is passing on PR #7 "Add feature" \(orch\/my-project-1 → main\) at aaaaaaa: https:\/\/github.com\/o\/r\/pull\/7$/);
+		assert.match(
+			s.inbox()[0],
+			/opened: .* \(CI passing, mergeable\)\nCI is passing on PR #7 "Add feature" \(orch\/my-project-1 → main\) at aaaaaaa: https:\/\/github.com\/o\/r\/pull\/7\nPR #7 .* is ready to merge at aaaaaaa \(merge gate passed\): https:\/\/github.com\/o\/r\/pull\/7$/,
+		);
 		await s.poll();
 		assert.equal(s.inbox().length, 1);
 		s.gh.prs[BRANCH] = [ghPr({ headRefOid: "ccccccc3333", statusCheckRollup: [pending()] })];
@@ -281,7 +284,7 @@ test("CI failure: AO's message with log tail, framed as the orchestrator system,
 			`${SYSTEM_FRAME} CI is failing on ${IDENT}.\n\nFailed: build (failed)\nFailure URL: https://github.com/o/r/actions/runs/100/job/200\n\nLog tail (last 2 lines):\n\`\`\`\nnpm test\nerror: boom\n\`\`\`\n\nUse the included log tail and failure URL first; fetch full CI logs only if you need additional context. Fix the issues and push again.\nPR: ${URL}`,
 		]);
 		assert.equal(s.m.get(s.id)?.status, "working", "an idle worker starts a turn");
-		assert.equal(s.m.get(s.id)?.prFeedback?.ciNudges, 1);
+		assert.equal(s.m.get(s.id)?.prFeedback?.repairs, 1);
 
 		await s.poll();
 		await s.poll();
@@ -318,8 +321,8 @@ test("CI repair budget: 5 nudges per PR, then one [stuck] report to the orchestr
 		assert.equal(nudges(s).length, CI_NUDGE_BUDGET);
 		const stuck = s.inbox().filter((t) => t.includes("[stuck]"));
 		assert.equal(stuck.length, 1, "the stuck report is sent once");
-		assert.match(stuck[0], /\[stuck\] my-project-1 "feat"\nCI keeps failing on PR #7 .*https:\/\/github.com\/o\/r\/pull\/7.*5 automated fix requests were sent .*\(build\)/s);
-		assert.equal(s.m.get(s.id)?.prFeedback?.ciStuckReported, true);
+		assert.match(stuck[0], /\[stuck\] my-project-1 "feat"\nRepair budget spent on PR #7 .*https:\/\/github.com\/o\/r\/pull\/7.*5 automated fix requests .* were sent and CI still fails \(build\)/s);
+		assert.equal(s.m.get(s.id)?.prFeedback?.repairBudgetReported, true);
 	} finally {
 		s.cleanup();
 	}
@@ -335,7 +338,7 @@ test("hold: no CI or behind-base nudge while waiting on input or exited; the con
 		s.gh.behind["bbbbbbb2222..aaaaaaa1111"] = 2;
 		await s.poll();
 		assert.equal(nudges(s).length, 0, "held while waiting on input");
-		assert.equal(s.m.get(s.id)?.prFeedback?.ciNudges, undefined, "a held nudge is not recorded");
+		assert.equal(s.m.get(s.id)?.prFeedback?.repairs, undefined, "a held nudge is not recorded");
 
 		s.gh.prs[BRANCH] = [ghPr({ statusCheckRollup: [failing()], mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" })];
 		await s.poll();
@@ -553,7 +556,7 @@ test("persistence: PR state and nudge dedup survive a pi restart", async () => {
 		const h2 = await harness({ at: { repo: s.repo, home: s.home, cleanup: () => {} }, host: new FakeHost() });
 		assert.equal(h2.m.get(s.id)?.pr?.number, 7);
 		assert.equal(h2.m.get(s.id)?.pr?.mergeable, "conflicting");
-		assert.equal(h2.m.get(s.id)?.prFeedback?.ciNudges, 1);
+		assert.equal(h2.m.get(s.id)?.prFeedback?.repairs, 2, "CI and conflict nudges share the repair budget");
 		h2.m.claim();
 		await h2.m.restore(s.id);
 		// the conflict nudge was still queued at shutdown: the restore re-delivers it once, after the
@@ -566,13 +569,13 @@ test("persistence: PR state and nudge dedup survive a pi restart", async () => {
 		const s2 = await setup(h2);
 		await s2.poll();
 		assert.deepEqual(nudges(s2), [], "same failure and same conflict: nothing re-sent by the observer after restart");
-		assert.equal(h2.m.get(s.id)?.prFeedback?.ciNudges, 1, "the re-delivered nudge is not counted against the CI budget again");
+		assert.equal(h2.m.get(s.id)?.prFeedback?.repairs, 2, "the re-delivered nudge is not counted against the budget again");
 		assert.equal(s2.inbox().length, 0, "the PR is not announced again");
 
 		s2.gh.prs[BRANCH] = [ghPr({ headRefOid: "new", statusCheckRollup: [failing("build", 5, 6)], mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" })];
 		await s2.poll();
 		assert.equal(nudges(s2).length, 1);
-		assert.equal(h2.m.get(s.id)?.prFeedback?.ciNudges, 2, "the budget carries over");
+		assert.equal(h2.m.get(s.id)?.prFeedback?.repairs, 3, "the budget carries over");
 	} finally {
 		s.cleanup();
 	}
@@ -655,7 +658,7 @@ test("worker killed during the log fetch: nothing delivered, not a gh error, oth
 		};
 		await s.poll(); // must not throw
 		assert.equal(nudges(s).length, 0);
-		assert.equal(s.m.get(s.id)?.prFeedback?.ciNudges, undefined, "not recorded as sent");
+		assert.equal(s.m.get(s.id)?.prFeedback?.repairs, undefined, "not recorded as sent");
 		assert.ok(s.host.h(b.id).sent.some((t) => /merge conflicts on PR #8/.test(t)), "the next worker is still served");
 		s.obs.start();
 		await s.clock.next(s.obs);
@@ -713,10 +716,10 @@ test("CI budget resets when CI goes green on a head", async () => {
 			if (s.worker().busy) s.worker().finish();
 		};
 		for (let i = 0; i < CI_NUDGE_BUDGET; i++) await fail(i);
-		assert.equal(s.m.get(s.id)?.prFeedback?.ciNudges, CI_NUDGE_BUDGET);
+		assert.equal(s.m.get(s.id)?.prFeedback?.repairs, CI_NUDGE_BUDGET);
 		s.gh.prs[BRANCH] = [ghPr({ headRefOid: "green", statusCheckRollup: [passing()] })];
 		await s.poll();
-		assert.equal(s.m.get(s.id)?.prFeedback?.ciNudges, undefined);
+		assert.equal(s.m.get(s.id)?.prFeedback?.repairs, undefined);
 		await fail(100);
 		assert.equal(nudges(s).length, CI_NUDGE_BUDGET + 1, "nudging resumes after green");
 		assert.equal(s.inbox().filter((t) => t.includes("[stuck]")).length, 0);
@@ -794,7 +797,7 @@ test("auto-restore + PR loop: PR state survives, a queued nudge is re-delivered 
 		s.gh.prs[BRANCH] = [ghPr({ statusCheckRollup: [failing()], mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" })];
 		await s.poll(); // the conflict nudge is queued behind it
 		assert.equal(nudges(s).length, 2);
-		assert.equal(s.m.get(s.id)?.prFeedback?.ciNudges, 1);
+		assert.equal(s.m.get(s.id)?.prFeedback?.repairs, 2);
 		const sf = s.m.get(s.id)!.sessionFile!;
 		sh(s.repo, `mkdir -p "$(dirname '${sf}')" && echo {} > '${sf}'`); // a real session file: native resume
 		await s.m.shutdown("reload");
@@ -814,7 +817,7 @@ test("auto-restore + PR loop: PR state survives, a queued nudge is re-delivered 
 		const r = h2.m.get(s.id)!;
 		assert.equal(r.pr?.number, 7, "persisted PR state survives the restore");
 		assert.equal(r.pr?.mergeable, "conflicting");
-		assert.equal(r.prFeedback?.ciNudges, 1, "the re-delivered nudge is not counted against the CI budget again");
+		assert.equal(r.prFeedback?.repairs, 2, "the re-delivered nudge is not counted against the budget again");
 		assert.equal(r.prFeedback?.conflictSent, true);
 
 		w.deliverFollowUp();
@@ -828,7 +831,7 @@ test("auto-restore + PR loop: PR state survives, a queued nudge is re-delivered 
 		await s2.poll();
 		assert.equal(nudges(s2).length, 1);
 		assert.match(nudges(s2)[0], /CI is failing/);
-		assert.equal(h2.m.get(s.id)?.prFeedback?.ciNudges, 2, "the budget carries over: counted once per nudge");
+		assert.equal(h2.m.get(s.id)?.prFeedback?.repairs, 3, "the budget carries over: counted once per nudge");
 		await h2.m.shutdown();
 	} finally {
 		s.cleanup();
