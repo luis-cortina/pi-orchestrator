@@ -71,6 +71,10 @@ export interface OrchestratorSettings {
 	runtime: WorkerRuntime;
 	/** Context use (percent of the model's window) at which a chat rolls over to a handoff note (default 70). */
 	rolloverAt: number;
+	/** Review every new head of a worker's PR with the automatic reviewer (absent = off, like AO). */
+	autoReview?: boolean;
+	/** Automatic review rounds per PR before they stop (absent = 5). */
+	reviewRounds?: number;
 	/** Merge a worker's PR automatically when its merge gate turns ready (default false). */
 	autoMerge?: boolean;
 	/** A PR with no CI checks never passes the merge gate (default false: it passes after ciGraceSec). */
