@@ -47,6 +47,12 @@ export function splitArgs(input: string): string[] {
 	return out;
 }
 
+/** PI_ORCHESTRATOR_REVIEW_IDLE_MS: a whole number of ms >= 0; anything else means the default. */
+export function reviewIdleMs(value: string | undefined): number | undefined {
+	if (value === undefined || !/^\s*\d+\s*$/.test(value)) return undefined;
+	return Number(value);
+}
+
 export interface ExtensionOptions {
 	/** gh seam (tests); default: the gh CLI. */
 	gh?: GhClient;
@@ -256,8 +262,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					else console.error(text);
 				},
 			});
-			const idle = process.env.PI_ORCHESTRATOR_REVIEW_IDLE_MS;
-			const rv = new AutoReviewer({ target: mgr, host, idleMs: idle !== undefined && idle !== "" ? Number(idle) : undefined });
+			const rv = new AutoReviewer({ target: mgr, host, idleMs: reviewIdleMs(process.env.PI_ORCHESTRATOR_REVIEW_IDLE_MS) });
 			reviewer = rv;
 			prObserver.subscribe((id) => rv.onObserved(id));
 		} catch (err) {

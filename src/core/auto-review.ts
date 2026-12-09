@@ -75,6 +75,10 @@ export interface AutoReviewTarget {
 	isOwner(): boolean;
 	claim(): void;
 	get(id: string): SessionRecord | undefined;
+	/** Live (not terminated) sessions. */
+	list(): SessionRecord[];
+	/** Record changes (a kill, say). */
+	onChange(listener: (e: { type: string; id?: string }) => void): () => void;
 	canNudge(id: string, urgent?: boolean): boolean;
 	nudge(id: string, text: string): void;
 	notifyOrchestrator(entry: InboxEntry): void;
@@ -284,10 +288,21 @@ export class AutoReviewer {
 	private readonly g: ReviewGit;
 	private running = new Map<string, Running>();
 	private stopped = false;
+	/** Numbers review runs, so every run has its own checkout directory. */
+	private seq = 0;
 
 	constructor(o: AutoReviewerOptions) {
 		this.o = o;
 		this.g = o.git ?? cliReviewGit;
+		// a killed worker's review is cancelled (the observer no longer looks at terminated workers)
+		o.target.onChange((e) => {
+			const run = e.id ? this.running.get(e.id) : undefined;
+			if (!run || run.cancelled || !this.t.get(e.id!)?.terminated) return;
+			this.cancelRun(run, "the worker was killed");
+			const ar = this.t.get(e.id!)?.pr?.autoReview;
+			if (ar?.head === run.head && ar.verdict === "pending")
+				this.setState(e.id!, { head: run.head, verdict: "failed", summary: "cancelled: the worker was killed", at: this.now() });
+		});
 	}
 
 	private get t(): AutoReviewTarget {
@@ -315,6 +330,11 @@ export class AutoReviewer {
 		if (!Number.isInteger(n) || n < 1 || n > 100) throw new Error("reviewRounds must be a whole number from 1 to 100");
 		if (!this.t.isOwner()) this.t.claim();
 		this.t.registry.setSettings({ reviewRounds: n });
+		// a raised cap re-arms the cap report of PRs now under it (their next head is reviewed again)
+		for (const r of this.t.list()) {
+			const b = r.autoReviewBook;
+			if (b?.capReported && b.rounds < n) this.saveBook(r.id, { ...b, capReported: undefined });
+		}
 	}
 
 	/** Is a review of worker `id` running in this process? */
@@ -443,25 +463,36 @@ export class AutoReviewer {
 
 	private async runReview(id: string, run: Running): Promise<void> {
 		const t = this.t;
-		const dir = join(this.o.reviewsDir ?? join(t.registry.dir, "reviews"), id);
+		// a run of its own: a cancelled run still winding down must never remove the checkout of the next one
+		const dir = join(this.o.reviewsDir ?? join(t.registry.dir, "reviews"), `${id}-${short(run.head)}-${++this.seq}`);
+		const timeoutMs = this.o.timeoutMs ?? REVIEW_TIMEOUT_MS;
 		let timer: ReturnType<typeof setTimeout> | undefined;
+		// the whole review, checkout included, is bounded by one timeout
+		const timeout = new Promise<never>((_, rej) => {
+			timer = setTimeout(() => rej(new Error(`the review did not finish within ${Math.max(1, Math.round(timeoutMs / 60_000))} minutes`)), timeoutMs);
+			timer.unref?.();
+		});
+		timeout.catch(() => {});
+		const step = <T>(p: Promise<T>) => Promise.race([p, timeout]);
+		let checkout: Promise<void> | undefined;
+		/** This run has ended: a session that only starts now is stopped at once. */
+		let ended = false;
 		try {
 			const r = t.get(id);
 			const pr = r?.pr;
 			if (!r || !pr) throw new Error("the worker or its PR is gone");
-			await this.g.checkout(t.repoRoot, dir, run.head, r.branch);
+			checkout = this.g.checkout(t.repoRoot, dir, run.head, r.branch);
+			await step(checkout);
 			if (run.cancelled) return;
-			const base = await this.g.baseRef(dir, pr.baseBranch ?? r.base ?? "main");
-			const [diff, stat, log] = await Promise.all([
-				this.g.diff(dir, base, run.head),
-				this.g.diff(dir, base, run.head, { stat: true }),
-				this.g.log(dir, base, run.head),
-			]);
+			const base = await step(this.g.baseRef(dir, pr.baseBranch ?? r.base ?? "main"));
+			const [diff, stat, log] = await step(
+				Promise.all([this.g.diff(dir, base, run.head), this.g.diff(dir, base, run.head, { stat: true }), this.g.log(dir, base, run.head)]),
+			);
 			if (run.cancelled) return;
 			let verdict: ReviewVerdict | undefined;
 			let settle: ((err?: Error) => void) | undefined;
 			let modelError: string | undefined;
-			const handle = await this.o.host.start(
+			const starting = this.o.host.start(
 				{
 					id: `${id}-review`,
 					cwd: dir,
@@ -469,6 +500,8 @@ export class AutoReviewer {
 					appendSystemPrompt: reviewerSystemPrompt(id),
 					tools: reviewerTools({ cwd: dir, base, head: run.head, git: this.g, submit: (v) => (verdict ??= v) }),
 					toolNames: REVIEWER_TOOL_NAMES,
+					// the PR head must not be able to instruct its reviewer (AGENTS.md, skills, SYSTEM.md, settings)
+					isolated: true,
 					sessionDir: t.registry.sessionsDir,
 				},
 				(e) => {
@@ -477,6 +510,14 @@ export class AutoReviewer {
 					else if (e.type === "error") settle?.(new Error(e.message));
 				},
 			);
+			// a session that starts after the run gave up (timeout) is stopped at once
+			starting.then(
+				(h) => {
+					if (ended && run.handle !== h) h.abort().then(() => h.dispose(), () => h.dispose());
+				},
+				() => {},
+			);
+			const handle = await step(starting);
 			run.handle = handle;
 			run.wake = () => settle?.();
 			if (run.cancelled) {
@@ -485,10 +526,6 @@ export class AutoReviewer {
 				return;
 			}
 			if (handle.sessionFile) this.saveBook(id, { ...this.book(t.get(id) ?? r), sessionFile: handle.sessionFile });
-			const timeout = new Promise<never>((_, rej) => {
-				timer = setTimeout(() => rej(new Error(`the review did not finish within ${Math.round((this.o.timeoutMs ?? REVIEW_TIMEOUT_MS) / 60_000)} minutes`)), this.o.timeoutMs ?? REVIEW_TIMEOUT_MS);
-				timer.unref?.();
-			});
 			const turn = (text: string) =>
 				Promise.race([
 					new Promise<void>((res, rej) => {
@@ -515,7 +552,10 @@ export class AutoReviewer {
 			if (run.cancelled) return;
 			this.fail(id, run, (err as Error).message);
 		} finally {
+			ended = true;
 			if (timer) clearTimeout(timer);
+			// a checkout cut off by the timeout may still be writing: let it end (bounded) before removing
+			if (checkout) await Promise.race([checkout.catch(() => {}), new Promise((res) => setTimeout(res, 30_000).unref?.())]);
 			await this.g.remove(t.repoRoot, dir).catch(() => {});
 		}
 	}

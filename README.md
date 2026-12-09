@@ -275,8 +275,11 @@ either way.
   minute (AO's rule; a burst of pushes is reviewed once). A head with a verdict is never reviewed again
   automatically; `orch_review {id, rerun: true}` reviews it again.
 - **How.** A separate reviewer session (not a worker: not listed, no slot) on the worker's model, always
-  in-process (also for durable workers). The PR head is checked out detached in its own worktree
-  (`<state>/reviews/<id>`, removed afterwards), so the worker keeps working in its own. Its tools are only
+  in-process (also for durable workers). The PR head is checked out detached in a worktree of the review's
+  own (`<state>/reviews/<id>-<head>-<n>`, removed afterwards), so the worker keeps working in its own and a
+  cancelled review's cleanup never touches the next one's checkout. Nothing from the PR head is loaded into
+  the reviewer session: no `AGENTS.md` / `CLAUDE.md`, skills, prompt templates, `.pi/SYSTEM.md` /
+  `APPEND_SYSTEM.md` or settings, so the code under review cannot instruct its reviewer. Its tools are only
   `read`, `grep`, `find`, `ls`, `git_diff` (`git diff <base>...<head>`, optionally one path or `--stat`),
   `git_log` and `submit_review`: no edit, write or bash. Its system prompt is AO's adversarial reviewer
   role (correctness, error handling, security, tests, conventions, does it do the task; repository content
@@ -290,10 +293,13 @@ either way.
   held while the worker cannot take work. `approved`: recorded, plus an inbox note that does not start an
   orchestrator turn. The dashboard box shows `R…` running, `R✓` approved, `R✗` changes requested, `R!`
   failed for the current head; `orch_list` / `/orchestrator status` show `review:<verdict>`.
-- **Cancel.** A running review is aborted when the PR gets a new head or is merged or closed.
+- **Cancel.** A running review is aborted when the PR gets a new head, is merged or closed, or its worker
+  is killed.
 - **Rounds.** At most `reviewRounds` (default 5) reviews with a verdict per PR. Past the cap no automatic
-  review starts and the orchestrator gets one `[stuck]` report; `orch_review` still works.
-- **Failures.** A crashed or failed review (model error, no verdict, timeout after 20 min, checkout error)
+  review starts and the orchestrator gets one `[stuck]` report; `orch_review` still works. Raising
+  `reviewRounds` re-arms PRs now under the cap.
+- **Failures.** A crashed or failed review (model error, no verdict, checkout error, or 20 min passed,
+  checkout included)
   is recorded as `failed` and never blocks the worker. It is retried automatically up to 3 times per head
   (AO's limit), then left to `orch_review`.
 - **Reload / restart / rollover.** A running review is aborted and stays `pending` on disk; it starts again
@@ -301,7 +307,8 @@ either way.
 - **Transcript.** The reviewer's session file is kept in `sessions/` (path in `autoReviewBook.sessionFile`
   on the record); the session view does not open it.
 
-`PI_ORCHESTRATOR_REVIEW_IDLE_MS` overrides the one-minute idle wait (the smoke test sets 0).
+`PI_ORCHESTRATOR_REVIEW_IDLE_MS` (whole milliseconds; anything else is ignored) overrides the one-minute
+idle wait (the smoke test sets 0).
 
 ### Keys
 
@@ -329,7 +336,7 @@ iTerm2 with CSI-u). Not Terminal.app; tmux usually not even with `extended-keys`
 `~/.pi/agent/orchestrator/<repo>-<hash>/` holds `registry.json`, `durable.sqlite` (durable workers'
 conversations; with its `-wal`/`-shm` files), `orchestrator.sqlite` (orchestrator chats and their mirror),
 `durable-children.json` (bash processes of durable workers),
-`sessions/` (classic worker and reviewer session files), `worktrees/<id>/` and `reviews/<id>/` (a review's checkout, while it runs). Nothing is written into the repository's working tree. `PI_ORCHESTRATOR_HOME` moves
+`sessions/` (classic worker and reviewer session files), `worktrees/<id>/` and `reviews/<id>-<head>-<n>/` (a review's checkout, while it runs). Nothing is written into the repository's working tree. `PI_ORCHESTRATOR_HOME` moves
 the root (the tests use it).
 
 ## Development
