@@ -9,8 +9,14 @@
  * - tell the orchestrator (inbox, kind "pr") when the PR is first seen, when CI turns green on the
  *   current head, and when it is merged or closed;
  * - CI failing on the current head: send the worker AO's CI message (deduped by check name + head +
- *   status + log tail), at most CI_NUDGE_BUDGET times per PR, then a [stuck] report to the orchestrator;
+ *   status + log tail);
  * - conflicting: AO's merge-conflict message, once, re-armed when the PR is mergeable again;
+ * - review feedback: unresolved actionable review comments and changes-requested reviews are sent to
+ *   the worker (who, where, url, the quoted text), each comment / review once;
+ * - CI, conflict and review nudges share one repair budget per PR (REPAIR_BUDGET, reset when CI turns
+ *   green on a new head); when it is spent, nudges stop and the orchestrator gets one [stuck] report;
+ * - merge gate: pr.gate is computed for the current head (see merge-gate.ts); the orchestrator is told
+ *   once per head when it turns ready, and target.autoMerge (the autoMerge setting) may merge it;
  * - behind base (GitHub's BEHIND merge state, or a compare when behindBaseCompare is on) and not
  *   conflicting: one "update your branch" message per base-branch head.
  *
@@ -24,12 +30,18 @@
  * unauthenticated gh disables the observer with one notice.
  */
 import type { PrFeedbackState, PullRequestInfo, SessionRecord } from "../types.ts";
-import { type FailedCheck, type GhClient, GhError, type GhPr, failedChecks, mergeability, pickPr, prState, toPrInfo } from "./gh.ts";
+import { type FailedCheck, type GhClient, GhError, type GhPr, failedChecks, mergeability, pickPr, prState, type ReviewFeedback, toPrInfo } from "./gh.ts";
 import type { InboxEntry } from "./inbox.ts";
+import { type CiPolicy, computeGate, type Gate, newReviewItems, reviewMessage, sameGate } from "./merge-gate.ts";
 
 export const POLL_MS = 30_000;
 export const MAX_BACKOFF_MS = 10 * 60_000;
-export const CI_NUDGE_BUDGET = 5;
+/** Repair nudges (CI, conflict, review) per PR before the loop stops and asks the orchestrator. */
+export const REPAIR_BUDGET = 5;
+/** @deprecated the CI budget is now the shared REPAIR_BUDGET */
+export const CI_NUDGE_BUDGET = REPAIR_BUDGET;
+/** Review comment / review ids remembered per PR for dedup. */
+const REVIEW_SENT_MAX = 500;
 export const LOG_TAIL_LINES = 20;
 
 /** What the observer needs from the manager (the Manager implements it). */
@@ -47,6 +59,13 @@ export interface PrObserverTarget {
 	updatePr(id: string, patch: Pick<SessionRecord, "pr" | "prFeedback">): void;
 	/** Sha of origin/<branch> per the local remote-tracking ref (a push from the worktree updates it). */
 	remoteBranchSha(branch: string): Promise<string | undefined>;
+	/** requireCi / ciGraceSec settings for the merge gate (default: not required, 120 s grace). */
+	ciPolicy?(): Omit<CiPolicy, "headSeenAt">;
+	/**
+	 * After an observation that completed: merge the PR if autoMerge is on and `gate`, the gate this
+	 * observation just computed, is ready (never throws).
+	 */
+	autoMerge?(id: string, gate: Gate): Promise<void>;
 }
 
 export interface PrObserverOptions {
@@ -128,10 +147,11 @@ export function behindBaseMessage(ident: string, base: string, url: string): str
 	);
 }
 
-export function ciStuckNote(ident: string, url: string, checks: FailedCheck[]): string {
+/** The one [stuck] report when the repair budget is spent; `what` = what still needs fixing. */
+export function repairBudgetNote(ident: string, url: string, what: string): string {
 	return (
-		`CI keeps failing on ${ident} (${url}): ${CI_NUDGE_BUDGET} automated fix requests were sent and checks still fail ` +
-		`(${checks.map((c) => c.name).join(", ")}). Automatic CI nudges for this PR stopped; decide how to proceed.`
+		`Repair budget spent on ${ident} (${url}): ${REPAIR_BUDGET} automated fix requests (CI, conflict and review feedback) were sent ` +
+		`and ${what}. Automatic nudges for this PR stopped; decide how to proceed.`
 	);
 }
 
@@ -260,8 +280,9 @@ export class PrObserver {
 			if (r.pr && r.pr.state !== "open" && (!remoteSha || remoteSha === r.pr.headSha)) continue;
 			const pr = pickPr(await this.o.gh.prsForBranch(t.repoRoot, r.branch));
 			if (!pr) continue;
+			let gate: Gate | undefined;
 			try {
-				await this.observe(r, pr);
+				gate = await this.observe(r, pr);
 			} catch (err) {
 				if (err instanceof GhError) throw err;
 			} finally {
@@ -271,10 +292,13 @@ export class PrObserver {
 					} catch {}
 				}
 			}
+			// only after an observation that completed in this poll, with the gate it computed
+			if (gate) await t.autoMerge?.(r.id, gate);
 		}
 	}
 
-	private async observe(r: SessionRecord, gpr: GhPr): Promise<void> {
+	/** Observe one PR; returns the gate it computed when the whole observation completed (open PRs). */
+	private async observe(r: SessionRecord, gpr: GhPr): Promise<Gate | undefined> {
 		const t = this.o.target;
 		const now = this.o.now?.() ?? Date.now();
 		const isNew = r.prFeedback?.url !== gpr.url;
@@ -283,6 +307,10 @@ export class PrObserver {
 		// whatever happens below (a rate-limited log fetch, a failed delivery), keep what was already
 		// done: notes sent and nudges delivered must not be repeated on the next poll
 		try {
+			// review threads and reviews of an open PR. Unreadable (a gh error, a bad response): the gate says
+			// so and stays closed, while CI and conflict feedback go on without a back-off
+			let review: ReviewFeedback | undefined;
+			if (prState(gpr) === "open") review = await this.o.gh.reviewFeedback(t.repoRoot, gpr).catch(() => undefined);
 			// behind base: GitHub's BEHIND merge state (repos that require up-to-date branches); with
 			// behindBaseCompare also a compare of base head vs PR head (cached per sha pair)
 			let behindBy: number | undefined;
@@ -297,7 +325,18 @@ export class PrObserver {
 					}
 				}
 			}
-			pr = toPrInfo(gpr, behindBy, now);
+			// built in full before it is recorded: an error part-way leaves the record as it was
+			const next = toPrInfo(gpr, behindBy, now);
+			// the automatic reviewer's verdict is written on the record by the reviewer: gate with it (the
+			// write re-reads the record, so a verdict written meanwhile is not overwritten)
+			if (r.pr?.url === next.url && r.pr.autoReview) next.autoReview = r.pr.autoReview;
+			const headSeen = next.headSha && fb.headSeen?.sha !== next.headSha ? { sha: next.headSha, at: now } : fb.headSeen;
+			if (next.state === "open") {
+				const gate = computeGate(next, gpr, review, now, { ...t.ciPolicy?.(), headSeenAt: headSeen?.at });
+				next.gate = sameGate(gate, r.pr?.gate) ? r.pr!.gate : gate;
+			}
+			pr = next;
+			fb.headSeen = headSeen;
 			const ident = prIdentity(pr, r.branch);
 
 			// ---- tell the orchestrator ----------------------------------------------------------
@@ -315,17 +354,24 @@ export class PrObserver {
 				notes.push(`CI is passing on ${ident} at ${pr.headSha.slice(0, 7)}: ${pr.url}`);
 				fb.greenSha = pr.headSha;
 				// green again: the repair budget starts over for the next failure
-				fb.ciNudges = undefined;
-				fb.ciStuckReported = undefined;
+				fb.repairs = undefined;
+				fb.repairBudgetReported = undefined;
+			}
+			if (pr.gate?.ready && fb.readySha !== pr.gate.head) {
+				notes.push(`${ident} is ready to merge at ${pr.gate.head.slice(0, 7)} (merge gate passed): ${pr.url}`);
+				fb.readySha = pr.gate.head;
 			}
 			if (notes.length) t.notifyOrchestrator({ kind: "pr", from: r.id, name: r.name, text: notes.join("\n"), trigger: true });
 
 			// ---- feed back ------------------------------------------------------------------------
-			if (pr.state !== "open") return;
+			if (pr.state !== "open") return undefined;
 			if (pr.ci === "failing") await this.ciNudge(r, gpr, pr, ident, fb);
 
 			if (pr.mergeable === "conflicting") {
-				if (!fb.conflictSent && this.feedback(r, conflictMessage(ident, pr.url), true)) fb.conflictSent = true;
+				if (!fb.conflictSent && this.budgetLeft(r, fb, ident, pr.url, "the PR still has merge conflicts") && this.feedback(r, conflictMessage(ident, pr.url), true)) {
+					fb.conflictSent = true;
+					fb.repairs = (fb.repairs ?? 0) + 1;
+				}
 			} else if (pr.mergeable === "mergeable") {
 				fb.conflictSent = undefined; // re-arm: only a computed "mergeable" proves the conflict is gone
 			}
@@ -334,10 +380,11 @@ export class PrObserver {
 			if (pr.behindBase && pr.mergeable !== "conflicting" && baseSha && fb.behindBaseSha !== baseSha) {
 				if (this.feedback(r, behindBaseMessage(ident, pr.baseBranch ?? "the base branch", pr.url))) fb.behindBaseSha = baseSha;
 			}
+
+			if (review) this.reviewNudge(r, review, ident, pr.url, fb);
+			return pr.gate;
 		} finally {
 			const patch: Pick<SessionRecord, "pr" | "prFeedback"> = {};
-			// fields others keep on the same PR (the auto reviewer's verdict, say) survive the observation
-			if (pr && r.pr?.url === pr.url) pr = { ...r.pr, ...pr };
 			if (pr && prKey(pr) !== prKey(r.pr)) patch.pr = pr;
 			if (JSON.stringify(fb) !== JSON.stringify(r.prFeedback ?? null)) patch.prFeedback = fb;
 			if (patch.pr || patch.prFeedback) t.updatePr(r.id, patch);
@@ -376,11 +423,7 @@ export class PrObserver {
 		if (!checks.length) return;
 		const probe = ciProbe(checks, pr.headSha);
 		if (probe === fb.ciProbe) return; // this exact failure was handled already
-		if ((fb.ciNudges ?? 0) >= CI_NUDGE_BUDGET) {
-			if (!fb.ciStuckReported) {
-				t.notifyOrchestrator({ kind: "stuck", from: r.id, name: r.name, text: ciStuckNote(ident, pr.url, checks), trigger: true });
-				fb.ciStuckReported = true;
-			}
+		if (!this.budgetLeft(r, fb, ident, pr.url, `CI still fails (${checks.map((c) => c.name).join(", ")})`)) {
 			fb.ciProbe = probe;
 			return;
 		}
@@ -396,6 +439,28 @@ export class PrObserver {
 		if (!this.feedback(r, ciFailureMessage(ident, withLogs, pr.url))) return;
 		fb.ciProbe = probe;
 		fb.ciSig = sig;
-		fb.ciNudges = (fb.ciNudges ?? 0) + 1;
+		fb.repairs = (fb.repairs ?? 0) + 1;
+	}
+
+	/** Is the PR's repair budget left? When spent: false, and the orchestrator is told once. */
+	private budgetLeft(r: SessionRecord, fb: PrFeedbackState, ident: string, url: string, what: string): boolean {
+		if ((fb.repairs ?? 0) < REPAIR_BUDGET) return true;
+		if (!fb.repairBudgetReported) {
+			this.o.target.notifyOrchestrator({ kind: "stuck", from: r.id, name: r.name, text: repairBudgetNote(ident, url, what), trigger: true });
+			fb.repairBudgetReported = true;
+		}
+		return false;
+	}
+
+	/** New unresolved review comments and changes-requested reviews: one message, each item sent once. */
+	private reviewNudge(r: SessionRecord, review: ReviewFeedback, ident: string, url: string, fb: PrFeedbackState): void {
+		const items = newReviewItems(review, fb.reviewSent ?? []);
+		const ids = [...items.reviews.map((x) => x.id), ...items.comments.map((x) => x.comment.id)];
+		if (!ids.length) return;
+		const n = ids.length;
+		if (!this.budgetLeft(r, fb, ident, url, `${n} review item${n === 1 ? "" : "s"} still need${n === 1 ? "s" : ""} addressing`)) return;
+		if (!this.feedback(r, reviewMessage(ident, items, url))) return; // held: re-evaluated on a later poll
+		fb.reviewSent = [...(fb.reviewSent ?? []), ...ids].slice(-REVIEW_SENT_MAX);
+		fb.repairs = (fb.repairs ?? 0) + 1;
 	}
 }

@@ -70,7 +70,10 @@ export async function removeWorktree(root: string, path: string): Promise<void> 
 	await tryGit(root, ["worktree", "prune"]);
 }
 
-/** Delete a branch (used only to roll back a branch this extension just created). */
+/**
+ * Force-delete a local branch: to roll back a branch this extension just created, and after a merge
+ * when the branch points at the merged head (nothing unmerged on it).
+ */
 export async function deleteBranch(root: string, branch: string): Promise<void> {
 	await git(root, ["branch", "-D", "--", branch]);
 }

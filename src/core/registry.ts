@@ -75,6 +75,12 @@ export interface OrchestratorSettings {
 	autoReview?: boolean;
 	/** Automatic review rounds per PR before they stop (absent = 5). */
 	reviewRounds?: number;
+	/** Merge a worker's PR automatically when its merge gate turns ready (default false). */
+	autoMerge?: boolean;
+	/** A PR with no CI checks never passes the merge gate (default false: it passes after ciGraceSec). */
+	requireCi?: boolean;
+	/** Seconds after a new head during which a PR with no checks waits for them to register (default 120). */
+	ciGraceSec?: number;
 }
 
 export const DEFAULT_SETTINGS: OrchestratorSettings = { autoRestore: true, runtime: "durable", rolloverAt: 70 };

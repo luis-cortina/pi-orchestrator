@@ -213,7 +213,7 @@ test("auto review: approved is recorded, the worker gets nothing, the orchestrat
 		assert.equal(s.nudges().length, 0);
 		assert.ok(!s.inbox().some((t) => /approved/.test(t)), "the approval note does not start an orchestrator turn");
 		assert.match(s.m.takeInbox()?.text ?? "", /Automatic review approved PR #7 .* at aaaaaaa: looks right/);
-		assert.equal(prSummary(s.m.get(s.id)!.pr), "#7 ci:pending mergeable review:approved");
+		assert.equal(prSummary(s.m.get(s.id)!.pr), "#7 ci:pending mergeable review:approved blocked");
 	} finally {
 		s.cleanup();
 	}
@@ -658,4 +658,39 @@ test("PI_ORCHESTRATOR_REVIEW_IDLE_MS: whole milliseconds, anything else is the d
 	assert.equal(reviewIdleMs("1.5"), undefined);
 	assert.equal(reviewIdleMs("0"), 0);
 	assert.equal(reviewIdleMs(" 2500 "), 2500);
+});
+
+test("merge gate reads the reviewer end to end: changes_requested blocks it, approved on the same head unblocks it", async () => {
+	const s = await setup();
+	const green = { statusCheckRollup: [passing()] };
+	const gate = () => s.m.get(s.id)!.pr!.gate!;
+	try {
+		await s.observe(HEAD1, green); // the review of HEAD1 starts after this observation
+		await s.observe(HEAD1, green);
+		assert.equal(gate().ready, false, "blocked while the review runs");
+		assert.deepEqual(gate().reasons, ["automatic review pending on aaaaaaa"]);
+		await submit(s, changes);
+		s.worker().finish();
+		await s.observe(HEAD1, green);
+		assert.equal(s.state()?.verdict, "changes_requested", "the observation kept the verdict");
+		assert.equal(gate().head, HEAD1);
+		assert.equal(gate().ready, false);
+		assert.deepEqual(gate().reasons, ["automatic review changes requested on aaaaaaa"]);
+
+		s.rv.review(s.id, true); // same head, reviewed again
+		await submit(s, approve);
+		await s.observe(HEAD1, green);
+		assert.equal(s.state()?.verdict, "approved");
+		assert.equal(gate().ready, true, "approved on the same head: ready");
+		assert.deepEqual(gate().reasons, []);
+
+		// a new head without a verdict is not ready until it is reviewed
+		await s.observe(HEAD2, green);
+		await s.observe(HEAD2, green);
+		assert.equal(gate().ready, false);
+		assert.match(gate().reasons.join(), /automatic review (pending|has not reviewed) on ccccccc|has not reviewed ccccccc/);
+	} finally {
+		s.rv.stop();
+		s.cleanup();
+	}
 });

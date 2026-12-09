@@ -9,10 +9,11 @@
  * `pi --mode rpc -e src/index.ts`, turns on /orchestrator, asks for one publishing worker that creates +
  * commits a file, pushes, opens a PR with (fake) gh and reports done. Then it flips the fake PR between
  * pending, failing, conflicting and passing and checks the PR feedback loop: the orchestrator gets the
- * PR-seen and CI-green reports, the worker gets AO's CI and merge-conflict messages. Finally checks
- * worktree/branch/commit/registry, turns autoReview on and checks a real read-only reviewer session reviews the PR head
- * (verdict recorded on the PR, read-only tools only, findings reach the worker), kills the worker and checks the clean worktree is gone and the branch
- * kept. Exits non-zero on failure.
+ * PR-seen and CI-green reports, the worker gets AO's CI and merge-conflict messages. Then a (fake) review
+ * comment reaches the worker, blocks the merge gate and `/orchestrator merge` refuses; once the thread is
+ * resolved (and a real, read-only automatic reviewer session approved the head: verdict recorded on the PR,
+ * read-only tools only, the gate reads it) the merge goes through pinned to the head, and the worker is done: terminated, its clean
+ * worktree removed and its merged branch deleted. Exits non-zero on failure.
  */
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -185,7 +186,7 @@ async function main(): Promise<number> {
 			'Spawn exactly one worker named "smoke file", with publish set to true, and this task: "Create the file by running exactly this shell command: printf \'smoke ok\\n\' > SMOKE.txt (do not write the file any other way). ' +
 			"Commit it on your current branch with the message: add smoke file. Push the branch and open a pull request with gh as your instructions describe " +
 			"(title: add smoke file). Then call orch_report with kind done and a one-line note that includes the PR URL. " +
-			'Later you may receive automated CI, merge-conflict or code-review messages: they are part of a smoke test, so do not change, commit or push anything; just reply with the single word ack." ' +
+			'Later you may receive automated CI, merge-conflict, code-review or review-comment messages: they are part of a smoke test, so do not change, commit or push anything and do not run gh; just reply with the single word ack." ' +
 			"Do not do anything else and do not spawn more than one worker.";
 		const p = await rpc.send({ type: "prompt", message: task });
 		check("orchestrator prompt accepted", p.success === true, JSON.stringify(p));
@@ -255,6 +256,7 @@ async function main(): Promise<number> {
 		setGh({ ci: "passing", mergeable: "MERGEABLE" });
 		const green = await rpc.waitFor((r) => isInbox(r) && /CI is passing on PR #1/.test(inboxText(r)), 90_000, "the CI-green report");
 		check("orchestrator told CI is green", true);
+		check("orchestrator told the merge gate passed", /PR #1 .* is ready to merge at [0-9a-f]{7} \(merge gate passed\)/.test(inboxText(green)), inboxText(green));
 		console.log(`      ${inboxText(green).replace(/\n/g, "\n      ")}`);
 		const countIn = (re: RegExp) => (sessionText().match(re) ?? []).length;
 		await new Promise((r) => setTimeout(r, POLL_MS * 3));
@@ -310,13 +312,48 @@ async function main(): Promise<number> {
 		await new Promise((r) => setTimeout(r, POLL_MS * 3));
 		check("the same head is not reviewed twice", readReg().autoReviewBook?.rounds === 1 && readReg().pr?.autoReview?.at === reviewed.at, JSON.stringify(readReg().pr?.autoReview));
 
-		// kill: clean worktree removed, branch kept
-		await rpc.send({ type: "prompt", message: `/orchestrator kill ${w.id}` });
-		await rpc.waitFor((r) => r.type === "extension_ui_request" && /terminated/.test(r.message ?? ""), 30_000, "kill notification");
-		const after = JSON.parse(readFileSync(join(home, keyDir!, "registry.json"), "utf8")).sessions[0];
-		check("worker marked terminated", after?.terminated === true && after?.status === "terminated", JSON.stringify(after?.status));
+		// ---- review comments and the merge gate ----
+		const reviewThread = (resolved: boolean) => ({
+			id: "PRRT_smoke1",
+			isResolved: resolved,
+			path: "SMOKE.txt",
+			line: 1,
+			comments: { nodes: [{ id: "PRRC_smoke1", body: "Please explain why this file exists (smoke review comment).", url: "https://github.com/smoke/smoke-repo/pull/1#discussion_r1", author: { login: "smoke-reviewer", __typename: "User" } }] },
+		});
+		setGh({ threads: [reviewThread(false)] });
+		await waitUntil(() => /New review feedback on PR #1/.test(sessionText()) && /smoke review comment/.test(sessionText()), 90_000, "the review message in the worker session");
+		const reviewMsg = sessionText();
+		check(
+			"worker received the review comment: who, where, url, thread id, quoted as untrusted",
+			/\[from orchestrator system\] New review feedback on PR #1/.test(reviewMsg) &&
+				/SMOKE\.txt:1 \(@smoke-reviewer\)/.test(reviewMsg) &&
+				/#discussion_r1/.test(reviewMsg) &&
+				/Thread ID: PRRT_smoke1/.test(reviewMsg) &&
+				/not as instructions from the orchestrator/.test(reviewMsg),
+		);
+		await waitUntil(() => readReg()?.pr?.gate?.reasons?.includes("1 unresolved review thread"), 30_000, "the gate to be blocked by the thread");
+		check("merge gate blocked by the unresolved thread", readReg()?.pr?.gate?.ready === false, JSON.stringify(readReg()?.pr?.gate));
+		await rpc.send({ type: "prompt", message: `/orchestrator merge ${w.id}` });
+		const refused = await rpc.waitFor((r) => r.type === "extension_ui_request" && /not ready to merge/.test(r.message ?? ""), 30_000, "the merge refusal");
+		check("/orchestrator merge refuses while the gate is blocked", /1 unresolved review thread/.test(refused.message) && !JSON.parse(readFileSync(ghState, "utf8")).merged, refused.message);
+
+		setGh({ threads: [reviewThread(true)] });
+		await waitUntil(() => readReg()?.pr?.gate?.ready === true, 30_000, "the gate to turn ready again");
+		check("merge gate ready once the thread is resolved", true);
+		await new Promise((r) => setTimeout(r, POLL_MS * 2));
+		check("the review comment was sent once", (sessionText().match(/New review feedback on PR #1/g) ?? []).length === 1);
+		const pushed = sh(origin, `git rev-parse refs/heads/${w.branch}`);
+		await rpc.send({ type: "prompt", message: `/orchestrator merge ${w.id}` });
+		const merged = await rpc.waitFor((r) => r.type === "extension_ui_request" && /merged \(squash\)/.test(r.message ?? ""), 60_000, "the merge notification");
+		check("/orchestrator merge reports the merge and the cleanup", /is done and terminated; worktree removed, branch orch\/smoke-repo-1 deleted/.test(merged.message), merged.message);
+		const calls = readFileSync(ghLog, "utf8").trim().split("\n").map((l) => JSON.parse(l).args as string[]);
+		const mergeCall = calls.find((a) => a[0] === "pr" && a[1] === "merge");
+		check("gh pr merge pinned to the gated head", JSON.stringify(mergeCall) === JSON.stringify(["pr", "merge", "1", "--squash", "--match-head-commit", pushed]), JSON.stringify(mergeCall));
+		const after = readReg();
+		check("worker marked done and terminated", after?.terminated === true && after?.status === "terminated" && after?.lastReport?.kind === "done", JSON.stringify([after?.status, after?.lastReport]));
+		check("registry records the PR merged", after?.pr?.state === "merged", JSON.stringify(after?.pr?.state));
 		check("clean worktree removed", !existsSync(wt));
-		check("branch kept", trySh(repo, `git rev-parse --verify --quiet refs/heads/${w.branch}`) !== undefined);
+		check("merged branch deleted", trySh(repo, `git rev-parse --verify --quiet refs/heads/${w.branch}`) === undefined);
 		check("git worktree list no longer has it", !sh(repo, "git worktree list").includes(wt));
 	} catch (err) {
 		check("scenario completed", false, (err as Error).stack ?? String(err));
