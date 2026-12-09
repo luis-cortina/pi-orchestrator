@@ -438,10 +438,11 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 					case "config": {
 						const [key, value] = rest;
 						const st = m.registry.settings;
-						const usage = "usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | autoMerge on|off]";
+						const usage =
+							"usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | autoMerge on|off | requireCi on|off | ciGrace <seconds>]";
 						if (!key) {
 							say(
-								`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%\nautoMerge ${st.autoMerge ? "on" : "off"}`,
+								`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%\nautoMerge ${st.autoMerge ? "on" : "off"}\nrequireCi ${st.requireCi ? "on" : "off"}\nciGrace ${m.ciPolicy().graceSec}s`,
 							);
 							break;
 						}
@@ -458,6 +459,15 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 							if (value !== "on" && value !== "off") throw new Error(usage);
 							m.setAutoMerge(value === "on");
 							say(`autoMerge ${value}${value === "on" ? ": PRs whose merge gate turns ready are merged (squash) automatically" : ""}`);
+						} else if (key === "requireCi") {
+							if (value !== "on" && value !== "off") throw new Error(usage);
+							m.setRequireCi(value === "on");
+							say(`requireCi ${value}${value === "on" ? ": a PR with no CI checks never passes the merge gate" : ""}`);
+						} else if (key === "ciGrace") {
+							if (value === undefined) throw new Error(usage);
+							const n = Number(value.replace(/s$/, ""));
+							m.setCiGrace(n);
+							say(`ciGrace ${n}s`);
 						} else if (key === "rolloverAt") {
 							const n = Number(String(value ?? "").replace(/%$/, ""));
 							m.setRolloverAt(n);

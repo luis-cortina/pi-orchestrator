@@ -39,7 +39,7 @@ Pull-request tracking needs the [GitHub CLI](https://cli.github.com) (`gh`) on `
 | `/orchestrator send <id> <message>` | type to a worker (delivered unframed, like the session view) |
 | `/orchestrator kill <id>` / `restore <id>` / `rename <id> <name>` / `cleanup [--dry-run]` | |
 | `/orchestrator merge <id> [squash\|merge\|rebase]` | merge a worker's PR when its merge gate is ready (as `orch_merge`) |
-| `/orchestrator config [autoRestore on\|off \| runtime durable\|classic \| rolloverAt <percent> \| autoMerge on\|off]` | show or change settings (persisted in `registry.json` for the repo) |
+| `/orchestrator config [autoRestore on\|off \| runtime durable\|classic \| rolloverAt <percent> \| autoMerge on\|off \| requireCi on\|off \| ciGrace <seconds>]` | show or change settings (persisted in `registry.json` for the repo) |
 | `/agent <slot\|id>` | open a worker's session view |
 
 While the mode is on:
@@ -255,7 +255,9 @@ Like AO, the extension never opens a PR itself: the worker does, and the extensi
   instructions from the orchestrator. Each comment and review is sent once (ids persisted with the PR's
   feedback state, so this survives `/reload`, a restart and a chat rollover). As in AO, comments by bot
   accounts count only when anchored to a file line (summary chatter is ignored); resolved threads are
-  ignored.
+  ignored. Threads and comments are read page by page (100 per page, up to 1000 threads); a PR whose
+  reviews cannot be read (a gh error, a bad response, too many threads) keeps its gate closed
+  ("review threads unknown") without holding back CI and conflict feedback.
 - **Repair budget.** CI, merge-conflict and review nudges share one budget of 5 per PR. When it is spent,
   nudges for that PR stop and the orchestrator gets one `[stuck]` report saying what still needs fixing.
   The budget starts over when CI goes green on a new head. Behind-base nudges are not counted.
@@ -282,7 +284,11 @@ Each poll computes `pr.gate = {head, ready, reasons, at}` for the PR's exact cur
 when all of these hold, and otherwise lists each one that fails as a reason:
 
 - the PR is open and not a draft;
-- CI is `passing` on that head (no checks reported counts as not passing);
+- CI is `passing` on that head. A head with no checks at all waits `ciGrace` seconds (default 120,
+  counted from when the head was first seen) for checks to register; if none appear by then the repo is
+  taken to have no CI and the condition passes (`orch_get` says "no checks configured"). Checks that
+  appear later are gated as usual. `/orchestrator config requireCi on` (default off) makes "no checks"
+  block for good;
 - no reviewer's latest review requests changes, and GitHub's review decision is not "changes requested";
 - when the automatic reviewer has recorded a verdict (`pr.autoReview`), it approved this head;
 - no unresolved review thread (bot threads only when anchored to a file line, as above);
@@ -300,8 +306,13 @@ clean (a dirty one is kept, as `orch_cleanup` does) and its local branch is dele
 merged head (a branch with unmerged local commits is kept). The remote branch is left alone.
 
 `/orchestrator config autoMerge on` (default off) merges a PR automatically, squash, when its gate is ready
-on the current head. It waits while the worker is in the middle of a turn, tries once per head, and reports
-the merge (`[pr]`) or the failure (`[stuck]`) to the orchestrator. A PR merged on GitHub by someone else is
+on the current head. It only acts on the gate the poll that just completed computed (never on one left on
+the record by an earlier poll), re-checks the automatic reviewer's current verdict, never fires inside the
+CI grace period, waits while the worker is in the middle of a turn, tries once per head, and reports the
+merge (`[pr]`) or the failure (`[stuck]`) to the orchestrator. If the merge succeeds but stopping the
+worker or removing its worktree fails, `orch_merge` and autoMerge report it as merged with the cleanup
+error (the worker may need `orch_kill`), never as a failed merge. Observations that land while a merge
+runs are not written, and a PR recorded merged is never written back as open. A PR merged on GitHub by someone else is
 reported as before; its worker is not terminated automatically.
 
 ### Keys
@@ -405,8 +416,8 @@ view and keys.
 - **Repair budget** (5 per PR shared by CI, conflict and review nudges, reset when CI goes green on a new
   head, then one `[stuck]` report) is not in AO: AO's CI nudge has no cap and each review comment gets 3
   attempts. Here each review comment is sent once and new ones are batched into one message per poll.
-- **Merge gate.** AO's readiness rule, plus: no checks counts as not passing (so an automatic merge
-  cannot run before CI registers), GitHub's `BEHIND`/`BLOCKED` merge states block, and the automatic
+- **Merge gate.** AO's readiness rule, plus: a head with no checks waits a grace period for them to
+  register (so an automatic merge cannot run before CI starts), then passes unless `requireCi` is on, GitHub's `BEHIND`/`BLOCKED` merge states block, and the automatic
   reviewer's verdict gates. Merging uses `gh pr merge --match-head-commit` (AO uses the REST merge
   endpoint with the head sha), squash by default as in AO.
 - **Publish off** workers get no PR feedback; it goes to the orchestrator instead (AO has no such mode).

@@ -95,6 +95,8 @@ export interface PrFeedbackState {
 	reviewSent?: string[];
 	/** Head sha the orchestrator was last told the PR is ready to merge on. */
 	readySha?: string;
+	/** The current head and when it was first seen (start of the CI grace period). */
+	headSeen?: { sha: string; at: number };
 	/** Head sha an automatic merge was attempted on (one attempt per head). */
 	autoMergeSha?: string;
 	/** A merge-conflict nudge was sent and not re-armed yet. */

@@ -14,6 +14,19 @@ import { clean } from "./pr-observer.ts";
 
 export type Gate = NonNullable<PullRequestInfo["gate"]>;
 
+/** Default seconds a head with no CI checks waits for them to register before the CI condition passes. */
+export const CI_GRACE_SEC = 120;
+
+/** How a PR with no CI checks is gated. */
+export interface CiPolicy {
+	/** No checks never passes. */
+	requireCi?: boolean;
+	/** Grace period in seconds (default CI_GRACE_SEC). */
+	graceSec?: number;
+	/** When the current head was first seen; unknown = just now. */
+	headSeenAt?: number;
+}
+
 /** AO's IsActionableReviewComment: unresolved, and from a human or anchored to a file line (bot chatter is not). */
 export function isActionable(thread: GhReviewThread, c: GhReviewComment): boolean {
 	if (thread.resolved) return false;
@@ -33,13 +46,25 @@ export function changesRequested(fb: ReviewFeedback): GhReview[] {
 const short = (sha: string) => sha.slice(0, 7);
 
 /** The gate for the PR's current head. `feedback` undefined = review threads could not be read. */
-export function computeGate(pr: PullRequestInfo, gpr: Pick<GhPr, "mergeStateStatus">, feedback: ReviewFeedback | undefined, now: number): Gate {
+export function computeGate(
+	pr: PullRequestInfo,
+	gpr: Pick<GhPr, "mergeStateStatus">,
+	feedback: ReviewFeedback | undefined,
+	now: number,
+	ci: CiPolicy = {},
+): Gate {
 	const reasons: string[] = [];
 	const head = pr.headSha;
 	if (pr.state !== "open") reasons.push(`PR is ${pr.state}`);
 	if (!head) reasons.push("head commit unknown");
 	if (pr.draft) reasons.push("PR is a draft");
-	if (pr.ci === "none") reasons.push(`no CI checks reported on ${short(head)}`);
+	if (pr.ci === "none") {
+		// no checks: they may not have registered yet on a fresh head; after the grace period the repo is
+		// taken to have no CI (unless requireCi), so it is not blocked forever
+		const grace = ci.graceSec ?? CI_GRACE_SEC;
+		if (ci.requireCi) reasons.push(`no CI checks reported on ${short(head)} (requireCi is on)`);
+		else if (now - (ci.headSeenAt ?? now) < grace * 1000) reasons.push(`waiting up to ${grace}s for CI checks to register on ${short(head)}`);
+	}
 	else if (pr.ci !== "passing") reasons.push(`CI ${pr.ci} on ${short(head)}`);
 	const requested = feedback ? changesRequested(feedback) : [];
 	if (requested.length) reasons.push(`changes requested by ${requested.map((r) => `@${clean(r.author) || "unknown"}`).join(", ")}`);
@@ -70,7 +95,7 @@ export function gateSummary(pr: PullRequestInfo | undefined): string | undefined
 	const g = pr?.gate;
 	if (!g || pr?.state !== "open") return undefined;
 	if (g.head !== pr.headSha) return "gate: stale (head changed)";
-	return g.ready ? `gate: ready to merge at ${short(g.head)}` : `gate: blocked: ${g.reasons.join("; ")}`;
+	return g.ready ? `gate: ready to merge at ${short(g.head)}${pr.ci === "none" ? " (no checks configured)" : ""}` : `gate: blocked: ${g.reasons.join("; ")}`;
 }
 
 function fence(text: string): string {

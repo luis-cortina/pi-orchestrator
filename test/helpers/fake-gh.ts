@@ -17,8 +17,10 @@ export class FakeGh implements GhClient {
 	logError: GhError | undefined;
 	/** Review threads and latest reviews per PR number. */
 	reviews: Record<number, ReviewFeedback> = {};
-	/** Thrown by reviewFeedback only. */
-	reviewError: GhError | undefined;
+	/** Thrown by reviewFeedback only (any error, e.g. a bad response). */
+	reviewError: Error | undefined;
+	/** Runs inside reviewFeedback (e.g. to write a record while the gh call is in flight). */
+	onReviews: (() => void | Promise<void>) | undefined;
 	/** Merges performed: [number, head, method]; a successful merge marks the PR merged in `prs`. */
 	merges: Array<[number, string, MergeMethod]> = [];
 	/** Thrown by mergePr (e.g. the head moved). */
@@ -47,6 +49,7 @@ export class FakeGh implements GhClient {
 	}
 	async reviewFeedback(_cwd: string, pr: { number: number; url: string }): Promise<ReviewFeedback> {
 		this.calls.push(`reviews ${pr.number}`);
+		await this.onReviews?.();
 		if (this.error) throw this.error;
 		if (this.reviewError) throw this.reviewError;
 		return structuredClone(this.reviews[pr.number] ?? { threads: [], reviews: [] });

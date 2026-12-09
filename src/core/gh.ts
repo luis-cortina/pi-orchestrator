@@ -269,11 +269,19 @@ export function prRef(url: string): { owner: string; name: string; number: numbe
 	return m ? { owner: m[1], name: m[2], number: Number(m[3]) } : undefined;
 }
 
-/** Review threads (last 100) and each reviewer's latest review, as in AO's GitHub observer. */
-export const REVIEW_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
-latestReviews(first:50){nodes{id state url body commit{oid} author{login __typename}}}
-reviewThreads(last:100){nodes{id isResolved path line comments(first:50){nodes{id body url author{login __typename}}}}}
+const COMMENT_FIELDS = "pageInfo{hasNextPage endCursor} nodes{id body url author{login __typename}}";
+
+/** One page of review threads (with their first 100 comments) and each reviewer's latest review, as in AO's GitHub observer. */
+export const REVIEW_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){
+latestReviews(first:100){nodes{id state url body commit{oid} author{login __typename}}}
+reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved path line comments(first:100){${COMMENT_FIELDS}}}}
 }}}`;
+
+/** The next page of one thread's comments. */
+export const THREAD_COMMENTS_QUERY = `query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{comments(first:100,after:$after){${COMMENT_FIELDS}}}}}`;
+
+/** Pages read per PR (threads) and per thread (comments) before giving up as incomplete. */
+export const REVIEW_MAX_PAGES = 10;
 
 // biome-ignore lint: untyped GraphQL JSON
 type Json = any;
@@ -300,15 +308,24 @@ export function parseReviewFeedback(json: Json): ReviewFeedback {
 			resolved: !!t.isResolved,
 			path: t.path || undefined,
 			line: typeof t.line === "number" ? t.line : undefined,
-			comments: nodes(t.comments).map((c) => ({
-				id: String(c.id ?? ""),
-				author: String(c.author?.login ?? ""),
-				isBot: isBot(c.author),
-				body: String(c.body ?? ""),
-				url: c.url || undefined,
-			})),
+			comments: parseComments(t.comments),
 		})),
 	};
+}
+
+function parseComments(x: Json): GhReviewComment[] {
+	return (Array.isArray(x?.nodes) ? x.nodes.filter(Boolean) : []).map((c: Json) => ({
+		id: String(c.id ?? ""),
+		author: String(c.author?.login ?? ""),
+		isBot: isBot(c.author),
+		body: String(c.body ?? ""),
+		url: c.url || undefined,
+	}));
+}
+
+/** The next cursor of a GraphQL connection, or undefined on its last page. */
+function nextCursor(conn: Json): string | undefined {
+	return conn?.pageInfo?.hasNextPage && conn.pageInfo.endCursor ? String(conn.pageInfo.endCursor) : undefined;
 }
 
 // ---- the real client --------------------------------------------------------------------------
@@ -379,8 +396,36 @@ export class CliGhClient implements GhClient {
 	async reviewFeedback(cwd: string, pr: { number: number; url: string }): Promise<ReviewFeedback> {
 		const ref = prRef(pr.url);
 		if (!ref) throw new GhError("other", `cannot read review threads: unexpected PR url ${pr.url}`);
-		const out = await this.run(cwd, ["api", "graphql", "-f", `query=${REVIEW_QUERY}`, "-f", `owner=${ref.owner}`, "-f", `name=${ref.name}`, "-F", `number=${ref.number}`]);
-		return parseReviewFeedback(JSON.parse(out || "{}"));
+		const graphql = async (query: string, vars: string[]) => JSON.parse((await this.run(cwd, ["api", "graphql", "-f", `query=${query}`, ...vars])) || "{}");
+		const fb: ReviewFeedback = { threads: [], reviews: [] };
+		/** Threads whose comments continue on a further page. */
+		const more: Array<{ thread: GhReviewThread; after: string }> = [];
+		let after: string | undefined;
+		for (let page = 0; ; page++) {
+			if (page === REVIEW_MAX_PAGES) throw new GhError("other", `more than ${REVIEW_MAX_PAGES * 100} review threads`);
+			const vars = ["-f", `owner=${ref.owner}`, "-f", `name=${ref.name}`, "-F", `number=${ref.number}`, ...(after ? ["-f", `after=${after}`] : [])];
+			const json = await graphql(REVIEW_QUERY, vars);
+			const part = parseReviewFeedback(json);
+			if (page === 0) fb.reviews = part.reviews;
+			const raw = json.data.repository.pullRequest.reviewThreads;
+			part.threads.forEach((t, i) => {
+				const c = nextCursor(raw?.nodes?.filter(Boolean)[i]?.comments);
+				if (c) more.push({ thread: t, after: c });
+			});
+			fb.threads.push(...part.threads);
+			after = nextCursor(raw);
+			if (!after) break;
+		}
+		for (const m of more) {
+			let c: string | undefined = m.after;
+			for (let page = 0; c; page++) {
+				if (page === REVIEW_MAX_PAGES) throw new GhError("other", `more than ${(REVIEW_MAX_PAGES + 1) * 100} comments in review thread ${m.thread.id}`);
+				const conn = (await graphql(THREAD_COMMENTS_QUERY, ["-f", `id=${m.thread.id}`, "-f", `after=${c}`]))?.data?.node?.comments;
+				m.thread.comments.push(...parseComments(conn));
+				c = nextCursor(conn);
+			}
+		}
+		return fb;
 	}
 
 	async mergePr(cwd: string, number: number, headSha: string, method: MergeMethod): Promise<void> {

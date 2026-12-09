@@ -16,6 +16,8 @@ interface Setup {
 	h: Harness;
 	gh: FakeGh;
 	obs: PrObserver;
+	/** The observer's clock (ms); advance it to pass the CI grace period. */
+	clock: { now: number };
 	id: string;
 	head: string;
 	received(): string[];
@@ -30,7 +32,9 @@ async function setup(opts: { publish?: boolean; durable?: boolean; h?: Harness; 
 	const gh = opts.gh ?? new FakeGh();
 	const h = opts.h ?? (await harness({ gh, ...(opts.durable ? { durableHost: new FakeHost({ durable: true }) } : {}) }));
 	const clock = new ManualClock();
-	const obs = new PrObserver({ target: h.m, gh, notice: () => {}, schedule: clock.schedule, now: () => 1000 });
+	// starts at the real time: orch_merge (the manager) gates on Date.now()
+	const time = { now: Date.now() };
+	const obs = new PrObserver({ target: h.m, gh, notice: () => {}, schedule: clock.schedule, now: () => time.now });
 	h.m.setActive(true);
 	let id = h.m.list()[0]?.id;
 	if (!id) {
@@ -47,6 +51,7 @@ async function setup(opts: { publish?: boolean; durable?: boolean; h?: Harness; 
 		h,
 		gh,
 		obs,
+		clock: time,
 		id,
 		head,
 		received,
@@ -79,7 +84,15 @@ test("gate: ready only when every condition holds; each failing condition is a r
 	assert.deepEqual(reasons({ isDraft: true }), ["PR is a draft"]);
 	assert.deepEqual(reasons({ statusCheckRollup: [pending()] }), ["CI pending on aaaaaaa"]);
 	assert.deepEqual(reasons({ statusCheckRollup: [failing()] }), ["CI failing on aaaaaaa"]);
-	assert.deepEqual(reasons({ statusCheckRollup: [] }), ["no CI checks reported on aaaaaaa"]);
+	// no checks: wait for them to register, then pass (unless requireCi)
+	const none = info({ statusCheckRollup: [] });
+	assert.deepEqual(computeGate(none.pr, none.g, empty(), 5).reasons, ["waiting up to 120s for CI checks to register on aaaaaaa"], "head just seen");
+	assert.deepEqual(computeGate(none.pr, none.g, empty(), 119_999, { headSeenAt: 0 }).reasons, ["waiting up to 120s for CI checks to register on aaaaaaa"]);
+	assert.deepEqual(computeGate(none.pr, none.g, empty(), 120_000, { headSeenAt: 0 }).reasons, [], "no checks configured: passes after the grace");
+	assert.deepEqual(computeGate(none.pr, none.g, empty(), 10_000, { headSeenAt: 0, graceSec: 10 }).reasons, []);
+	assert.deepEqual(computeGate(none.pr, none.g, empty(), 1e9, { headSeenAt: 0, requireCi: true }).reasons, ["no CI checks reported on aaaaaaa (requireCi is on)"]);
+	none.pr.gate = computeGate(none.pr, none.g, empty(), 1e9, { headSeenAt: 0 });
+	assert.equal(gateSummary(none.pr), "gate: ready to merge at aaaaaaa (no checks configured)");
 	assert.deepEqual(reasons({ mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" }), ["merge conflicts"]);
 	assert.deepEqual(reasons({ mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN" }), ["mergeability unknown (GitHub is computing it)"]);
 	assert.deepEqual(reasons({ mergeStateStatus: "BEHIND" }), ["behind its base branch, which must be up to date"]);
@@ -254,18 +267,27 @@ test("review feedback: held while the worker waits on input; publish off goes to
 	}
 });
 
-test("review feedback: a gh error backs off without recording anything; the dedup survives a restart", async () => {
+test("review feedback: unreadable reviews keep the gate closed without backing off CI and conflict feedback; dedup survives a restart", async () => {
 	const s = await setup();
 	try {
-		s.set();
+		s.set({ statusCheckRollup: [failing("build", 1, 1)] });
 		s.gh.reviews[7] = { threads: [thread("1")], reviews: [] };
 		s.gh.reviewError = new GhError("rate_limit", "API rate limit exceeded");
-		await assert.rejects(s.poll(), GhError);
-		assert.equal(s.nudges().length, 0);
-		assert.equal(s.h.m.get(s.id)?.pr, undefined, "nothing recorded from a half-read observation");
+		await s.poll(); // no throw: no back-off
+		assert.equal(s.nudges().length, 1, "the CI nudge still goes out");
+		assert.match(s.nudges()[0], /CI is failing/);
+		assert.ok(s.h.m.get(s.id)?.pr?.gate?.reasons.includes("review threads unknown"));
+		s.h.host.h(s.id).finish();
+		s.gh.reviewError = new SyntaxError("Unexpected token < in JSON");
+		s.set({ mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" });
+		await s.poll();
+		assert.match(s.nudges().at(-1)!, /There are merge conflicts/, "a bad response does not stop the conflict nudge either");
+		s.h.host.h(s.id).finish();
+		s.set();
 		s.gh.reviewError = undefined;
 		await s.poll();
-		assert.equal(s.nudges().length, 1);
+		assert.equal(s.nudges().length, 3);
+		assert.match(s.nudges()[2], /New review feedback/);
 		s.h.host.h(s.id).finish();
 		await s.h.m.shutdown();
 		s.h.registry.release();
@@ -334,7 +356,7 @@ test("gate: persisted per head, orchestrator told once per ready head; autoRevie
 	try {
 		s.set({ statusCheckRollup: [pending()] });
 		await s.poll();
-		assert.deepEqual(s.h.m.get(s.id)?.pr?.gate, { head: s.head, ready: false, reasons: [`CI pending on ${s.head.slice(0, 7)}`], at: 1000 });
+		assert.deepEqual(s.h.m.get(s.id)?.pr?.gate, { head: s.head, ready: false, reasons: [`CI pending on ${s.head.slice(0, 7)}`], at: s.clock.now });
 		assert.ok(!s.inbox().join().includes("ready to merge"));
 
 		s.set();
@@ -508,4 +530,222 @@ test("autoMerge: a failure is reported once per head and not retried; works for 
 	} finally {
 		s.h.cleanup();
 	}
+});
+
+// ---- no CI checks: grace period, requireCi ---------------------------------------------------------
+
+test("no CI checks: blocked during the grace, ready after it; late checks re-gate; requireCi keeps it blocked; autoMerge waits", async () => {
+	const s = await setup();
+	try {
+		s.h.m.setAutoMerge(true);
+		s.set({ statusCheckRollup: [] });
+		await s.poll();
+		const gate = () => s.h.m.get(s.id)!.pr!.gate!;
+		assert.equal(s.h.m.get(s.id)?.prFeedback?.headSeen?.sha, s.head);
+		assert.deepEqual(gate().reasons, [`waiting up to 120s for CI checks to register on ${s.head.slice(0, 7)}`]);
+		s.clock.now += 119_000;
+		await s.poll();
+		assert.equal(gate().ready, false);
+		assert.equal(s.gh.count("merge"), 0, "autoMerge never fires inside the grace period");
+		await assert.rejects(s.h.m.merge(s.id), /waiting up to 120s for CI checks/, "orch_merge refuses inside it too");
+
+		// checks register late: re-evaluated, the gate follows CI
+		s.set({ statusCheckRollup: [pending()] });
+		await s.poll();
+		assert.deepEqual(gate().reasons, [`CI pending on ${s.head.slice(0, 7)}`]);
+
+		// a new head with no checks starts a new grace period
+		s.gh.prs[BRANCH] = [ghPr({ headRefOid: "c".repeat(40), statusCheckRollup: [] })];
+		s.h.m.setAutoMerge(false);
+		await s.poll();
+		assert.equal(s.h.m.get(s.id)?.prFeedback?.headSeen?.at, s.clock.now);
+		assert.equal(gate().ready, false);
+		s.clock.now += 120_000;
+		await s.poll();
+		assert.equal(gate().ready, true, "no checks configured: the CI condition passes after the grace");
+		assert.match(s.inbox().join("\n"), /is ready to merge at ccccccc/);
+
+		// checks appear after the gate was ready: it goes back to pending
+		s.gh.prs[BRANCH] = [ghPr({ headRefOid: "c".repeat(40), statusCheckRollup: [pending()] })];
+		await s.poll();
+		assert.equal(gate().ready, false);
+		assert.deepEqual(gate().reasons, ["CI pending on ccccccc"]);
+
+		// requireCi: no checks never pass
+		s.gh.prs[BRANCH] = [ghPr({ headRefOid: "c".repeat(40), statusCheckRollup: [] })];
+		s.h.m.setRequireCi(true);
+		await s.poll();
+		assert.deepEqual(gate().reasons, ["no CI checks reported on ccccccc (requireCi is on)"]);
+		s.h.m.setRequireCi(false);
+		await s.poll();
+		assert.equal(gate().ready, true);
+
+		// a configured grace, measured from when the head was first seen (120s ago)
+		s.h.m.setCiGrace(600);
+		await s.poll();
+		assert.equal(gate().ready, false);
+		assert.deepEqual(gate().reasons, ["waiting up to 600s for CI checks to register on ccccccc"]);
+	} finally {
+		s.h.cleanup();
+	}
+});
+
+// ---- review findings: stale gates, cleanup failures, merge races, concurrent autoReview -----------------
+
+test("autoMerge acts only on the gate this poll computed: an observation that failed merges nothing", async () => {
+	const s = await setup();
+	try {
+		s.h.m.setAutoMerge(true);
+		s.set();
+		s.h.m.sendFromUser(s.id, "busy");
+		await s.poll(); // gate ready, but the worker is mid-turn
+		assert.equal(s.h.m.get(s.id)?.pr?.gate?.ready, true);
+		assert.equal(s.gh.count("merge"), 0);
+		s.h.host.h(s.id).finish();
+
+		// poll 2: observe throws a non-gh error before the PR is built: nothing recorded, no merge
+		const policy = s.h.m.ciPolicy;
+		s.h.m.ciPolicy = () => {
+			throw new Error("boom");
+		};
+		s.gh.reviews[7] = { threads: [thread("new")], reviews: [] }; // a thread opened meanwhile, never read
+		await s.poll();
+		assert.equal(s.gh.count("merge"), 0, "the gate left by poll 1 is not acted on");
+		assert.equal(s.h.m.get(s.id)?.pr?.gate?.ready, true, "the record is as poll 1 left it");
+
+		// the next observation reads the thread: blocked, still no merge
+		s.h.m.ciPolicy = policy;
+		await s.poll();
+		assert.equal(s.gh.count("merge"), 0);
+		assert.deepEqual(s.h.m.get(s.id)?.pr?.gate?.reasons, ["1 unresolved review thread"]);
+
+		// and a direct call with a gate that is not the current one is refused
+		const g = s.h.m.get(s.id)!.pr!.gate!;
+		await s.h.m.autoMerge(s.id, { ...g, ready: true });
+		assert.equal(s.gh.count("merge"), 0);
+	} finally {
+		s.h.cleanup();
+	}
+});
+
+test("merge then cleanup failure: reported as merged with the cleanup error, never as a failed merge", async () => {
+	const s = await setup();
+	try {
+		s.set();
+		await s.poll();
+		const kill = s.h.m.kill.bind(s.h.m);
+		s.h.m.kill = async () => {
+			throw new Error("git worktree remove: permission denied");
+		};
+		const text = await runMerge(s.h, { id: s.id });
+		assert.match(text, /^PR #7 .* merged \(squash\) at [0-9a-f]{7}: .*, but cleanup failed: git worktree remove: permission denied\. .* may still be running; stop it with orch_kill\.$/);
+		const r = s.h.m.get(s.id)!;
+		assert.equal(r.pr?.state, "merged");
+		assert.equal(r.lastReport?.kind, "done");
+		assert.equal(r.terminated, false);
+		// the worker is still live: a stale observation of the same PR as open is not written over "merged"
+		s.h.m.updatePr(s.id, { pr: { ...r.pr!, state: "open" } });
+		assert.equal(s.h.m.get(s.id)?.pr?.state, "merged");
+		s.h.m.kill = kill;
+	} finally {
+		s.h.cleanup();
+	}
+
+	const a = await setup();
+	try {
+		a.h.m.setAutoMerge(true);
+		a.h.m.kill = async () => {
+			throw new Error("stop failed");
+		};
+		a.set();
+		await a.poll();
+		assert.equal(a.gh.merges.length, 1);
+		const last = a.inbox().at(-1)!;
+		assert.match(last, /autoMerge: PR #7 .* merged \(squash\).*but cleanup failed: stop failed/);
+		assert.ok(!/autoMerge of .* failed/.test(last), "not reported as a failed merge");
+	} finally {
+		a.h.cleanup();
+	}
+});
+
+test("merge race: an observation landing between the merge and the termination is not written", async () => {
+	const s = await setup();
+	try {
+		s.set();
+		await s.poll();
+		const stale = structuredClone(s.h.m.get(s.id)!);
+		const kill = s.h.m.kill.bind(s.h.m);
+		s.h.m.kill = async (id: string) => {
+			// a poll that read the PR as open before the merge finishes now
+			s.h.m.updatePr(id, { pr: stale.pr, prFeedback: stale.prFeedback });
+			assert.equal(s.h.m.get(id)?.pr?.state, "merged", "not written while the merge runs");
+			return kill(id);
+		};
+		await runMerge(s.h, { id: s.id });
+		const r = s.h.m.get(s.id)!;
+		assert.equal(r.pr?.state, "merged");
+		assert.equal(r.prFeedback?.notifiedState, "merged");
+		assert.equal(r.terminated, true);
+	} finally {
+		s.h.cleanup();
+	}
+});
+
+test("autoReview written during the gh calls is kept, and autoMerge honours it", async () => {
+	const s = await setup();
+	try {
+		s.set();
+		s.gh.onReviews = () => {
+			// the automatic reviewer records a verdict while the observer waits on gh
+			const r = s.h.m.get(s.id);
+			if (r?.pr) s.h.registry.update(s.id, { pr: { ...r.pr, autoReview: { head: s.head, verdict: "changes_requested", at: 5 } } });
+		};
+		s.h.registry.update(s.id, { pr: undefined });
+		await s.poll(); // first observation: no record PR yet
+		s.h.m.setAutoMerge(true);
+		await s.poll(); // the snapshot has no verdict; the reviewer writes one during the call
+		assert.equal(s.h.m.get(s.id)?.pr?.autoReview?.verdict, "changes_requested", "not overwritten by the stale snapshot");
+		assert.equal(s.gh.count("merge"), 0, "the gate computed from the stale snapshot does not merge");
+		s.gh.onReviews = undefined;
+		await s.poll();
+		assert.deepEqual(s.h.m.get(s.id)?.pr?.gate?.reasons, [`automatic review changes requested on ${s.head.slice(0, 7)}`]);
+	} finally {
+		s.h.cleanup();
+	}
+});
+
+test("CliGhClient: review threads and their comments are paginated", async () => {
+	const calls: string[][] = [];
+	const comment = (id: string) => ({ id, body: id, url: null, author: { login: "a", __typename: "User" } });
+	const page = (has: boolean, end: string | null) => ({ hasNextPage: has, endCursor: end });
+	const gh = new CliGhClient(async (_cwd, args) => {
+		calls.push(args);
+		const after = args.find((a) => a.startsWith("after="))?.slice(6);
+		if (args.some((a) => a.startsWith("id="))) {
+			// more comments of thread T1
+			return JSON.stringify({ data: { node: { comments: after === "c1" ? { pageInfo: page(true, "c2"), nodes: [comment("C1b")] } : { pageInfo: page(false, null), nodes: [comment("C1c")] } } } });
+		}
+		const threads =
+			after === "t1"
+				? { pageInfo: page(false, null), nodes: [{ id: "T2", isResolved: false, path: "b", line: 1, comments: { pageInfo: page(false, null), nodes: [comment("C2")] } }] }
+				: { pageInfo: page(true, "t1"), nodes: [{ id: "T1", isResolved: false, path: "a", line: 1, comments: { pageInfo: page(true, "c1"), nodes: [comment("C1a")] } }] };
+		return JSON.stringify({ data: { repository: { pullRequest: { latestReviews: { nodes: [] }, reviewThreads: threads } } } });
+	});
+	const fb = await gh.reviewFeedback("/r", { number: 7, url: URL });
+	assert.deepEqual(
+		fb.threads.map((t) => [t.id, t.comments.map((c) => c.id)]),
+		[
+			["T1", ["C1a", "C1b", "C1c"]],
+			["T2", ["C2"]],
+		],
+	);
+	assert.equal(calls.length, 4);
+	assert.ok(calls[1].includes("after=t1"));
+	assert.ok(calls[2].includes("id=T1") && calls[2].includes("after=c1"));
+
+	// a PR with endless pages is reported as incomplete, not read as "no threads"
+	const endless = new CliGhClient(async () =>
+		JSON.stringify({ data: { repository: { pullRequest: { latestReviews: { nodes: [] }, reviewThreads: { pageInfo: page(true, "x"), nodes: [] } } } } }),
+	);
+	await assert.rejects(endless.reviewFeedback("/r", { number: 7, url: URL }), /more than 1000 review threads/);
 });

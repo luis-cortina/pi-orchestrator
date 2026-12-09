@@ -32,7 +32,7 @@
 import type { PrFeedbackState, PullRequestInfo, SessionRecord } from "../types.ts";
 import { type FailedCheck, type GhClient, GhError, type GhPr, failedChecks, mergeability, pickPr, prState, type ReviewFeedback, toPrInfo } from "./gh.ts";
 import type { InboxEntry } from "./inbox.ts";
-import { computeGate, newReviewItems, reviewMessage, sameGate } from "./merge-gate.ts";
+import { type CiPolicy, computeGate, type Gate, newReviewItems, reviewMessage, sameGate } from "./merge-gate.ts";
 
 export const POLL_MS = 30_000;
 export const MAX_BACKOFF_MS = 10 * 60_000;
@@ -59,8 +59,13 @@ export interface PrObserverTarget {
 	updatePr(id: string, patch: Pick<SessionRecord, "pr" | "prFeedback">): void;
 	/** Sha of origin/<branch> per the local remote-tracking ref (a push from the worktree updates it). */
 	remoteBranchSha(branch: string): Promise<string | undefined>;
-	/** After each observation: merge the PR if autoMerge is on and its gate is ready (never throws). */
-	autoMerge?(id: string): Promise<void>;
+	/** requireCi / ciGraceSec settings for the merge gate (default: not required, 120 s grace). */
+	ciPolicy?(): Omit<CiPolicy, "headSeenAt">;
+	/**
+	 * After an observation that completed: merge the PR if autoMerge is on and `gate`, the gate this
+	 * observation just computed, is ready (never throws).
+	 */
+	autoMerge?(id: string, gate: Gate): Promise<void>;
 }
 
 export interface PrObserverOptions {
@@ -267,16 +272,19 @@ export class PrObserver {
 			if (r.pr && r.pr.state !== "open" && (!remoteSha || remoteSha === r.pr.headSha)) continue;
 			const pr = pickPr(await this.o.gh.prsForBranch(t.repoRoot, r.branch));
 			if (!pr) continue;
+			let gate: Gate | undefined;
 			try {
-				await this.observe(r, pr);
+				gate = await this.observe(r, pr);
 			} catch (err) {
 				if (err instanceof GhError) throw err;
 			}
-			await t.autoMerge?.(r.id);
+			// only after an observation that completed in this poll, with the gate it computed
+			if (gate) await t.autoMerge?.(r.id, gate);
 		}
 	}
 
-	private async observe(r: SessionRecord, gpr: GhPr): Promise<void> {
+	/** Observe one PR; returns the gate it computed when the whole observation completed (open PRs). */
+	private async observe(r: SessionRecord, gpr: GhPr): Promise<Gate | undefined> {
 		const t = this.o.target;
 		const now = this.o.now?.() ?? Date.now();
 		const isNew = r.prFeedback?.url !== gpr.url;
@@ -285,8 +293,10 @@ export class PrObserver {
 		// whatever happens below (a rate-limited log fetch, a failed delivery), keep what was already
 		// done: notes sent and nudges delivered must not be repeated on the next poll
 		try {
-			// review threads and reviews of an open PR (a gh error backs off before anything is recorded)
-			const review: ReviewFeedback | undefined = prState(gpr) === "open" ? await this.o.gh.reviewFeedback(t.repoRoot, gpr) : undefined;
+			// review threads and reviews of an open PR. Unreadable (a gh error, a bad response): the gate says
+			// so and stays closed, while CI and conflict feedback go on without a back-off
+			let review: ReviewFeedback | undefined;
+			if (prState(gpr) === "open") review = await this.o.gh.reviewFeedback(t.repoRoot, gpr).catch(() => undefined);
 			// behind base: GitHub's BEHIND merge state (repos that require up-to-date branches); with
 			// behindBaseCompare also a compare of base head vs PR head (cached per sha pair)
 			let behindBy: number | undefined;
@@ -301,14 +311,19 @@ export class PrObserver {
 					}
 				}
 			}
-			pr = toPrInfo(gpr, behindBy, now);
-			// the automatic reviewer's verdict is written on the record by the reviewer: keep it
-			if (r.pr?.url === pr.url && r.pr.autoReview) pr.autoReview = r.pr.autoReview;
-			const ident = prIdentity(pr, r.branch);
-			if (pr.state === "open") {
-				const gate = computeGate(pr, gpr, review, now);
-				pr.gate = sameGate(gate, r.pr?.gate) ? r.pr!.gate : gate;
+			// built in full before it is recorded: an error part-way leaves the record as it was
+			const next = toPrInfo(gpr, behindBy, now);
+			// the automatic reviewer's verdict is written on the record by the reviewer: gate with it (the
+			// write re-reads the record, so a verdict written meanwhile is not overwritten)
+			if (r.pr?.url === next.url && r.pr.autoReview) next.autoReview = r.pr.autoReview;
+			const headSeen = next.headSha && fb.headSeen?.sha !== next.headSha ? { sha: next.headSha, at: now } : fb.headSeen;
+			if (next.state === "open") {
+				const gate = computeGate(next, gpr, review, now, { ...t.ciPolicy?.(), headSeenAt: headSeen?.at });
+				next.gate = sameGate(gate, r.pr?.gate) ? r.pr!.gate : gate;
 			}
+			pr = next;
+			fb.headSeen = headSeen;
+			const ident = prIdentity(pr, r.branch);
 
 			// ---- tell the orchestrator ----------------------------------------------------------
 			const notes: string[] = [];
@@ -335,7 +350,7 @@ export class PrObserver {
 			if (notes.length) t.notifyOrchestrator({ kind: "pr", from: r.id, name: r.name, text: notes.join("\n"), trigger: true });
 
 			// ---- feed back ------------------------------------------------------------------------
-			if (pr.state !== "open") return;
+			if (pr.state !== "open") return undefined;
 			if (pr.ci === "failing") await this.ciNudge(r, gpr, pr, ident, fb);
 
 			if (pr.mergeable === "conflicting") {
@@ -353,6 +368,7 @@ export class PrObserver {
 			}
 
 			if (review) this.reviewNudge(r, review, ident, pr.url, fb);
+			return pr.gate;
 		} finally {
 			const patch: Pick<SessionRecord, "pr" | "prFeedback"> = {};
 			if (pr && prKey(pr) !== prKey(r.pr)) patch.pr = pr;
