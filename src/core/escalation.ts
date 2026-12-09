@@ -6,7 +6,9 @@
  * - ready_to_merge: a worker's open PR has `pr.gate.ready` (the merge gate is computed elsewhere); with autoMerge
  *   on, only once the automatic merge of that head was tried and did not merge it (a PR merged automatically
  *   never notifies);
- * - stuck: a worker's last report is stuck, or its PR ran out of repair budget (prFeedback.repairBudgetReported).
+ * - stuck: a worker's last report is stuck, or its PR ran out of repair budget (prFeedback.repairBudgetReported),
+ *   or stuck detection flagged it (stuck.flaggedAt, once per episode), or its automatic rollover gave up
+ *   after its retry budget (rolloverRetry.gaveUp, once per give-up).
  *
  * Each event has a key (session + report time, PR url + head, ...). A key is acted on once: the keys are
  * persisted in escalations.json next to registry.json, so a /reload, a pi restart or an orchestrator chat
@@ -73,6 +75,25 @@ export function escalationEvents(records: SessionRecord[], repo: string, holdRea
 			out.push({ ...base, type: "needs_input", key: `needs_input:${r.id}:${rep.at}`, text: `${who} needs input: ${oneLine(rep.note)}`, note: rep.note, at: rep.at });
 		if (rep?.kind === "stuck")
 			out.push({ ...base, type: "stuck", key: `stuck:${r.id}:${rep.at}`, text: `${who} is stuck: ${oneLine(rep.note)}`, note: rep.note, at: rep.at });
+		// stuck detection (no progress / idle without a report after a nudge): one event per flagged episode
+		if (r.stuck?.flaggedAt)
+			out.push({
+				...base,
+				type: "stuck",
+				key: `stuck_detected:${r.id}:${r.stuck.flaggedAt}`,
+				text: `${who} looks stuck: ${r.stuck.reason === "no_progress" ? "no progress" : "idle without reporting done or needs_input"}, and no status report after a nudge`,
+				at: r.stuck.flaggedAt,
+			});
+		// a rollover that ran out of retries: one event per give-up (a manual retry starts a new budget)
+		const rr = r.rolloverRetry;
+		if (rr?.gaveUp)
+			out.push({
+				...base,
+				type: "stuck",
+				key: `rollover_budget:${r.id}:${r.rollovers ?? 0}:${rr.failures}`,
+				text: `${who}: its context rollover failed ${rr.failures} times (${oneLine(rr.error ?? "unknown error")}); automatic retries stopped. /orchestrator rollover ${r.id} retries it`,
+				at: r.lastActivityAt,
+			});
 		const pr = r.pr;
 		if (pr?.state === "open" && pr.gate?.ready && !holdReady?.(r))
 			out.push({

@@ -762,3 +762,20 @@ test("gate: a head past the round cap stays blocked until orch_review approves i
 		s.cleanup();
 	}
 });
+
+test("guardrails: a reviewer session holds no worker slot (maxWorkers) and is never nudged as stuck", async () => {
+	const s = await setup();
+	try {
+		s.m.setMaxWorkers(1);
+		await s.observe();
+		const r = await s.reviewer();
+		assert.equal(s.m.occupied(), 1, "only the worker counts");
+		s.m.checkStuck(Date.now() + 60 * 60_000);
+		assert.equal(r.followUps.length + r.sent.length, 1, "the reviewer got its prompt and nothing else");
+		await assert.rejects(s.m.spawn({ name: "second", prompt: "t" }), (e: Error & { code?: string }) => e.code === "capacity");
+		await s.m.kill(s.id);
+		await s.m.spawn({ name: "second", prompt: "t" }); // the running reviewer does not block the freed slot
+	} finally {
+		s.cleanup();
+	}
+});

@@ -179,6 +179,15 @@ async function main(): Promise<number> {
 		FAKE_GH_LOG: ghLog,
 	});
 	const started = Date.now();
+	/** The orchestrator's tool calls, oldest first: name, arguments and (when finished) the result. */
+	const orchestratorTools = () =>
+		rpc.log
+			.filter((r) => r.type === "tool_execution_end")
+			.map((r) => `${r.toolName}${r.isError ? " (error)" : ""}: ${JSON.stringify(r.result?.content?.[0]?.text ?? "").slice(0, 160)}`);
+	const regFile = () => {
+		const d = readdirSync(home).find((x) => x.startsWith("smoke-repo-"));
+		return d ? join(home, d, "registry.json") : join(home, "missing", "registry.json");
+	};
 	try {
 		const on = await rpc.send({ type: "prompt", message: "/orchestrator on" });
 		check("/orchestrator on accepted", on.success === true, JSON.stringify(on));
@@ -291,6 +300,22 @@ async function main(): Promise<number> {
 			rpc.notifications().at(-1),
 		);
 
+		// worker cap: with maxWorkers 1 and one worker running, a second spawn is refused before anything is created
+		await rpc.send({ type: "prompt", message: "/orchestrator config maxWorkers 1" });
+		await rpc.waitFor((r) => r.type === "extension_ui_request" && /^maxWorkers 1$/.test(r.message ?? ""), 15_000, "maxWorkers set");
+		await rpc.send({ type: "prompt", message: '/orchestrator spawn "over the cap" print hello' });
+		const capped = await rpc.waitFor(
+			(r) => r.type === "extension_ui_request" && /cannot spawn a worker|spawned/.test(r.message ?? ""),
+			30_000,
+			"the capped spawn's answer",
+		);
+		check("a spawn past maxWorkers is refused", /cannot spawn a worker: 1 worker already running \(maxWorkers 1\)/.test(capped.message ?? ""), capped.message);
+		const regCap = JSON.parse(readFileSync(join(home, keyDir!, "registry.json"), "utf8"));
+		check("nothing created for the refused spawn", regCap.sessions.length === 1 && regCap.settings?.maxWorkers === 1, JSON.stringify(regCap.settings));
+
+		await rpc.send({ type: "prompt", message: "/orchestrator config maxWorkers 4" });
+		await rpc.waitFor((r) => r.type === "extension_ui_request" && /^maxWorkers 4$/.test(r.message ?? ""), 15_000, "maxWorkers restored");
+
 		const readReg = () => JSON.parse(readFileSync(join(home, keyDir!, "registry.json"), "utf8")).sessions[0] ?? {};
 
 		// ---- review comments and the merge gate ----
@@ -339,15 +364,26 @@ async function main(): Promise<number> {
 
 		// ---- automatic reviewer: a real, read-only reviewer session on a second worker's PR ----
 		// separate from the merge flow above, so no merge check depends on what the model answers
-		const W2 = "smoke-repo-2";
-		const reg2 = () => (JSON.parse(readFileSync(join(home, keyDir!, "registry.json"), "utf8")).sessions as Rec[]).find((x) => x.id === W2) ?? {};
+		// found by name, not by id: the id depends on what the model did before
+		const reg2 = () => (JSON.parse(readFileSync(join(home, keyDir!, "registry.json"), "utf8")).sessions as Rec[]).find((x) => x.name === "review target") ?? {};
 		const task2 =
-			'Spawn exactly one more worker named "review target", with publish set to true, and this task: "Create the file by running exactly this shell command: printf \'review me\\n\' > REVIEW.txt (do not write the file any other way). ' +
+			`Worker ${w.id} is finished, merged and terminated: do not message, restore or kill it. ` +
+			'Call orch_spawn now to spawn exactly one new worker named "review target", with publish set to true, and this task: "Create the file by running exactly this shell command: printf \'review me\\n\' > REVIEW.txt (do not write the file any other way). ' +
 			"Commit it on your current branch with the message: add review file. Push the branch and open a pull request with gh as your instructions describe " +
 			"(title: add review file). Then call orch_report with kind done and a one-line note that includes the PR URL. " +
 			'Later you may receive automated code-review messages: they are part of a smoke test, so do not change, commit or push anything and do not run gh; just reply with the single word ack." ' +
 			"Do not do anything else.";
+		const beforeTask2 = rpc.log.length;
 		await rpc.send({ type: "prompt", message: task2 });
+		// the model sometimes acts on the finished worker instead of spawning: one explicit reminder, logged
+		const spawned = await waitUntil(() => reg2().id, 3 * 60_000, "the second worker to be spawned").catch(() => undefined);
+		if (!spawned) {
+			console.log(`      (no spawn yet; tool calls so far: ${orchestratorTools().slice(-6).join(" | ")}; asking once more)`);
+			await rpc.waitFor((r) => r.type === "agent_settled" && rpc.log.indexOf(r) >= beforeTask2, TIMEOUT_MS, "orchestrator to settle").catch(() => {});
+			await rpc.send({ type: "prompt", message: `You have not spawned it yet. ${task2}` });
+		}
+		const W2 = await waitUntil(() => reg2().id as string | undefined, TIMEOUT_MS, "the second worker to be spawned");
+		check("the second spawn was not refused by the worker cap", !orchestratorTools().some((t) => /^orch_spawn \(error\).*maxWorkers/.test(t)), orchestratorTools().join(" | "));
 		await waitUntil(() => reg2().pr?.number === 2 && reg2().pr?.state === "open" && reg2().pr, TIMEOUT_MS, "the second worker's PR #2");
 		check("second worker opened PR #2", true);
 		await rpc.send({ type: "prompt", message: "/orchestrator config autoReview on" });
@@ -409,6 +445,15 @@ async function main(): Promise<number> {
 		check("scenario completed", false, (err as Error).stack ?? String(err));
 		const tail = rpc.log.slice(-15).map((r) => JSON.stringify(r).slice(0, 300));
 		console.log(`--- last rpc records ---\n${tail.join("\n")}\n--- stderr ---\n${rpc.stderr.slice(-2000)}`);
+		// what the orchestrator did and what the registry says, so a failure can be told apart (model or code)
+		console.log(`--- orchestrator tool calls ---\n${orchestratorTools().slice(-20).join("\n")}`);
+		try {
+			const reg = JSON.parse(readFileSync(regFile(), "utf8"));
+			const rows = (reg.sessions as Rec[]).map((x) => `${x.id} "${x.name}" ${x.status} pr=${x.pr ? `#${x.pr.number} ${x.pr.state}` : "-"} report=${x.lastReport?.kind ?? "-"}`);
+			console.log(`--- registry ---\nsettings ${JSON.stringify(reg.settings)}\n${rows.join("\n")}`);
+		} catch (e) {
+			console.log(`--- registry unreadable: ${(e as Error).message}`);
+		}
 	} finally {
 		await rpc.close();
 		// remove any worktrees we created, then the temp dir

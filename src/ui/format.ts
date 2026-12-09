@@ -16,6 +16,7 @@ const STATUS: Record<DisplayStatus, { label: string; glyph: string; color: Color
 	working: { label: "Working", glyph: "", color: "accent" },
 	needs_input: { label: "Input needed", glyph: "▲", color: "warning" },
 	idle: { label: "Idle", glyph: "●", color: "success" },
+	stuck: { label: "Stuck", glyph: "!", color: "error" },
 	exited: { label: "Exited", glyph: "✕", color: "error" },
 	terminated: { label: "Terminated", glyph: "✕", color: "dim" },
 };

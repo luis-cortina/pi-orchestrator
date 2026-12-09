@@ -390,3 +390,38 @@ test("escalation with autoMerge off: ready notifies at once; holdReadyForAutoMer
 	assert.equal(holdReadyForAutoMerge(rec("h"), true, () => true), true, "merge running");
 	assert.equal(holdReadyForAutoMerge(rec("h"), true, () => false), false, "attempted, over, still open");
 });
+
+test("escalation: stuck detection and a rollover out of retries reach the human once each", async () => {
+	const s = await setup();
+	try {
+		const id = await worker(s);
+		s.esc.scan();
+		// stuck detection through the manager: idle without a report, nudged, still idle, flagged
+		const t0 = Date.now();
+		s.m.checkStuck(t0 + 11 * 60_000);
+		s.host.h(id).finish("no report");
+		assert.deepEqual(s.esc.scan(), [], "nudged only: nothing for the human yet");
+		s.m.checkStuck(t0 + 22 * 60_000);
+		let ev = s.esc.scan();
+		assert.deepEqual(
+			ev.map((e) => e.type),
+			["stuck"],
+		);
+		assert.match(ev[0].text, /looks stuck: idle without reporting done or needs_input/);
+		s.m.checkStuck(t0 + 60 * 60_000);
+		assert.deepEqual(s.esc.scan(), [], "one notification per episode");
+		assert.deepEqual(s.make().scan(), [], "not again after a reload");
+
+		// the worker's rollover gives up after its retry budget
+		s.registry.update(id, { rolloverRetry: { failures: 2, retryAt: 1, error: "provider down" } });
+		assert.deepEqual(s.esc.scan(), [], "still retrying: nothing");
+		s.registry.update(id, { rolloverRetry: { failures: 4, gaveUp: true, error: "provider down" } });
+		ev = s.esc.scan();
+		assert.equal(ev.length, 1);
+		assert.match(ev[0].text, /rollover failed 4 times \(provider down\); automatic retries stopped/);
+		assert.deepEqual(s.esc.scan(), [], "once per give-up");
+		assert.equal(s.notes.length, 2, "two notifications in total");
+	} finally {
+		s.cleanup();
+	}
+});

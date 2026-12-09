@@ -2,9 +2,10 @@
  * Session records: id/slot allocation, status derivation, persistence and change events.
  * State lives in <stateDir>/registry.json, outside the repo.
  */
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, uptime } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { type Activity, CONTEXT_WARN_POINTS, type DisplayStatus, type SessionRecord, type WorkerRuntime } from "../types.ts";
 
@@ -31,8 +32,9 @@ export function idPrefix(repoRoot: string): string {
 	return (clean || "repo").slice(0, 12).replace(/-+$/, "") || "repo";
 }
 
-export function deriveStatus(r: Pick<SessionRecord, "terminated" | "activity">): DisplayStatus {
+export function deriveStatus(r: Pick<SessionRecord, "terminated" | "activity"> & Pick<Partial<SessionRecord>, "stuck">): DisplayStatus {
 	if (r.terminated) return "terminated";
+	if (r.stuck?.flaggedAt && (r.activity === "active" || r.activity === "idle")) return "stuck";
 	switch (r.activity) {
 		case "waiting_input":
 			return "needs_input";
@@ -54,11 +56,24 @@ export function validateName(name: string): string {
 	return n;
 }
 
+/**
+ * The pi process that holds the repo. `startedAt` (ms epoch, the process's start time) tells it apart
+ * from an unrelated process that got the same pid after the owner died; records without it (older
+ * versions) are trusted on the pid alone.
+ */
+interface Owner {
+	pid: number;
+	startedAt?: number;
+	/** Its start in seconds since boot (os.uptime): unaffected by wall-clock steps where ps etime is boot-relative (Linux). */
+	bootStart?: number;
+	sessionFile?: string;
+}
+
 interface RegistryFile {
 	version: 1;
 	counter: number;
 	/** The pi process currently running the orchestrator for this repo ("one orchestrator per repo"). */
-	owner?: { pid: number; sessionFile?: string };
+	owner?: Owner;
 	/** Repo-wide orchestrator settings (absent = defaults). */
 	settings?: Partial<OrchestratorSettings>;
 	sessions: SessionRecord[];
@@ -71,6 +86,10 @@ export interface OrchestratorSettings {
 	runtime: WorkerRuntime;
 	/** Context use (percent of the model's window) at which a chat rolls over to a handoff note (default 70). */
 	rolloverAt: number;
+	/** Most workers running at once in this process (spawns past it fail; restores wait for a slot). */
+	maxWorkers: number;
+	/** Minutes without progress (or idle without a report) before a worker is nudged, then flagged stuck; 0 = off. */
+	stuckAfter: number;
 	/** Issue intake (absent = DEFAULT_INTAKE: off, label "agent"). */
 	intake?: import("./intake.ts").IntakeSettings;
 	/** Human escalation (absent = DEFAULT_NOTIFY: on, no command). */
@@ -87,7 +106,7 @@ export interface OrchestratorSettings {
 	ciGraceSec?: number;
 }
 
-export const DEFAULT_SETTINGS: OrchestratorSettings = { autoRestore: true, runtime: "durable", rolloverAt: 70 };
+export const DEFAULT_SETTINGS: OrchestratorSettings = { autoRestore: true, runtime: "durable", rolloverAt: 70, maxWorkers: 4, stuckAfter: 10 };
 /** rolloverAt bounds: below 20 rolls over constantly, above 90 leaves no room for the handoff request. */
 export const ROLLOVER_MIN = 20;
 export const ROLLOVER_MAX = 90;
@@ -109,10 +128,13 @@ export class Registry {
 
 	/** This process's pid (overridable so tests can play a second pi process). */
 	readonly pid: number;
+	/** This process's start time (ms epoch), recorded with the claim; absent when the pid is overridden (tests). */
+	readonly startedAt: number | undefined;
 
-	constructor(repoRoot: string, home = orchestratorHome(), opts?: { pid?: number }) {
+	constructor(repoRoot: string, home = orchestratorHome(), opts?: { pid?: number; startedAt?: number }) {
 		this.repoRoot = repoRoot;
 		this.pid = opts?.pid ?? process.pid;
+		this.startedAt = opts?.startedAt ?? (opts?.pid === undefined ? PROCESS_STARTED_AT : undefined);
 		this.dir = join(home, projectKey(repoRoot));
 		this.file = join(this.dir, "registry.json");
 		this.prefix = idPrefix(repoRoot);
@@ -153,7 +175,7 @@ export class Registry {
 		this.counter = data.counter ?? 0;
 		this.owner = data.owner;
 		const o = data.owner;
-		const ownerGone = !o || o.pid === this.pid || !pidAlive(o.pid);
+		const ownerGone = !o || this.isMe(o) || !ownerAlive(o);
 		for (const r of data.sessions ?? []) {
 			if (!r.terminated && r.activity !== "exited") {
 				if (ownerGone && !r.interrupted)
@@ -171,10 +193,16 @@ export class Registry {
 		}
 	}
 
+	/** Is this owner record this process (same pid and, when both are known, same start time)? */
+	private isMe(o: Owner | undefined): boolean {
+		if (!o || o.pid !== this.pid) return false;
+		return o.startedAt === undefined || this.startedAt === undefined || Math.abs(o.startedAt - this.startedAt) <= START_TOLERANCE_MS;
+	}
+
 	/** Pid of another live pi process that owns this repo's orchestrator, read from disk. */
 	private otherOwner(disk = this.readDisk()): number | undefined {
 		const o = disk?.owner;
-		return o && o.pid !== this.pid && pidAlive(o.pid) ? o.pid : undefined;
+		return o && !this.isMe(o) && ownerAlive(o) ? o.pid : undefined;
 	}
 
 	/**
@@ -184,7 +212,7 @@ export class Registry {
 	 */
 	save(): void {
 		const disk = this.readDisk();
-		if (disk?.owner?.pid !== this.pid) return;
+		if (!disk || !this.isMe(disk.owner)) return;
 		this.write(disk, disk.owner);
 	}
 
@@ -209,17 +237,18 @@ export class Registry {
 		const disk = this.readDisk();
 		const other = this.otherOwner(disk);
 		if (other !== undefined) return other;
-		const takingOver = disk?.owner?.pid !== this.pid;
+		const takingOver = !this.isMe(disk?.owner);
 		// taking over: what is on disk is newer than anything this process loaded or changed meanwhile
 		if (takingOver) this.load(disk);
-		this.write(disk, { pid: this.pid, sessionFile });
+		const start = this.startedAt !== undefined ? { startedAt: this.startedAt, bootStart: PROCESS_BOOT_START } : {};
+		this.write(disk, { pid: this.pid, ...start, sessionFile });
 		if (takingOver) for (const l of this.listeners) l();
 		return undefined;
 	}
 
 	/** Does this process hold the claim (per the file on disk)? */
 	isOwner(): boolean {
-		return this.readDisk()?.owner?.pid === this.pid;
+		return this.isMe(this.readDisk()?.owner);
 	}
 
 	/** Pid of another live pi process that owns the repo's orchestrator (read-only check). */
@@ -229,7 +258,7 @@ export class Registry {
 
 	release(): void {
 		const disk = this.readDisk();
-		if (disk?.owner?.pid === this.pid) this.write(disk, undefined);
+		if (this.isMe(disk?.owner)) this.write(disk, undefined);
 	}
 
 	get settings(): Readonly<OrchestratorSettings> {
@@ -314,6 +343,57 @@ export class Registry {
 
 	setActivity(id: string, activity: Activity): SessionRecord {
 		return this.update(id, { activity, lastActivityAt: Date.now() });
+	}
+}
+
+/** When this process started (ms epoch). */
+const PROCESS_STARTED_AT = Math.round(Date.now() - process.uptime() * 1000);
+/** How far the recorded and the observed start time of an owner may differ (ps etime has 1 s resolution). */
+const START_TOLERANCE_MS = 10_000;
+
+/** When this process started, in seconds since boot. */
+const PROCESS_BOOT_START = Math.round(uptime() - process.uptime());
+
+/** What ownerAlive observes (injectable for tests). */
+export interface OwnerProbe {
+	alive: (pid: number) => boolean;
+	/** Seconds since `pid` started (ps etime), undefined when unknown. */
+	age: (pid: number) => number | undefined;
+	/** Wall clock, ms epoch. */
+	now: () => number;
+	/** Seconds since boot. */
+	uptime: () => number;
+}
+
+const SYSTEM_PROBE: OwnerProbe = { alive: pidAlive, age: processAgeSec, now: Date.now, uptime };
+
+/**
+ * Is the recorded owner still running? Its pid must be alive, and the process with that pid must have
+ * started when the owner did: a pid the OS handed to an unrelated process after the owner died (crash,
+ * SIGKILL) does not count. The start is compared two ways, on the wall clock (`startedAt`) and since
+ * boot (`bootStart`), and the owner is taken for dead only when every recorded start mismatches. A
+ * wall-clock step shifts at most one of them (ps etime is wall-based on macOS, boot-relative on Linux),
+ * so it cannot make a live owner look dead. When the start time cannot be read, the pid decides.
+ */
+export function ownerAlive(o: Owner, probe: OwnerProbe = SYSTEM_PROBE): boolean {
+	if (!probe.alive(o.pid)) return false;
+	const age = probe.age(o.pid);
+	if (age === undefined) return true;
+	const checks: boolean[] = [];
+	if (o.startedAt !== undefined) checks.push(Math.abs(probe.now() - age * 1000 - o.startedAt) <= START_TOLERANCE_MS);
+	if (o.bootStart !== undefined) checks.push(Math.abs(probe.uptime() - age - o.bootStart) * 1000 <= START_TOLERANCE_MS);
+	return !checks.length || checks.some(Boolean);
+}
+
+/** Seconds since `pid` started (ps etime), undefined when unknown. */
+function processAgeSec(pid: number): number | undefined {
+	try {
+		const out = execFileSync("ps", ["-o", "etime=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+		const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(out);
+		if (!m) return undefined;
+		return Number(m[1] ?? 0) * 86400 + Number(m[2] ?? 0) * 3600 + Number(m[3]) * 60 + Number(m[4]);
+	} catch {
+		return undefined;
 	}
 }
 

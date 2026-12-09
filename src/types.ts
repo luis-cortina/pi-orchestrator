@@ -10,8 +10,8 @@ export type SessionKind = "orchestrator" | "worker";
 /** Raw, event-driven activity of a worker session. */
 export type Activity = "starting" | "active" | "idle" | "waiting_input" | "exited";
 
-/** What the dashboard shows. Derived: terminated > needs_input > working > idle > exited. */
-export type DisplayStatus = "starting" | "working" | "needs_input" | "idle" | "exited" | "terminated";
+/** What the dashboard shows. Derived: terminated > needs_input > stuck > working > idle > exited. */
+export type DisplayStatus = "starting" | "working" | "needs_input" | "idle" | "exited" | "terminated" | "stuck";
 
 export type ReportKind = "checkpoint" | "needs_input" | "stuck" | "done";
 
@@ -177,8 +177,28 @@ export interface SessionRecord {
 	rollovers?: number;
 	/** Context window use as last reported by the worker's session (absent until known). */
 	context?: ContextUsage;
+	/** Durable runtime: its automatic rollover keeps failing (backoff state); absent when fine. */
+	rolloverRetry?: RetryState;
+	/** When the orchestrator (or a peer) last gave it work; a done / needs_input report after this settles it. */
+	workAt?: number;
+	/** Stuck / idle detection: the current episode (nudged, then flagged); cleared by progress, a report or new work. */
+	stuck?: StuckState;
 	/** The GitHub issue this worker was spawned for by issue intake (never spawned twice per issue). */
 	issue?: IssueLink;
+}
+
+/**
+ * A worker that made no progress (no model output, tool call or report) for the stuckAfter time while
+ * running, or that sat idle that long without reporting done / needs_input after it was given work.
+ * It is sent one nudge asking for a status report; if nothing changes for another stuckAfter, it is
+ * flagged (shown as "stuck") and the orchestrator gets one stuck report.
+ */
+export interface StuckState {
+	reason: "no_progress" | "idle_unreported";
+	/** When the nudge was sent (the episode started). */
+	nudgedAt: number;
+	/** When it was flagged and reported to the orchestrator. */
+	flaggedAt?: number;
 }
 
 /** A same-repository GitHub issue a worker works on. */
@@ -201,6 +221,18 @@ export interface ContextUsage {
 }
 
 export type WorkerRuntime = "durable" | "classic";
+
+/** Backoff of an automatic action that failed (a rollover); see core/retry.ts. */
+export interface RetryState {
+	/** Consecutive failed attempts. */
+	failures: number;
+	/** No automatic attempt before this time (ms epoch). */
+	retryAt?: number;
+	/** The cap was reached: only a manual retry tries again. */
+	gaveUp?: boolean;
+	/** The last error. */
+	error?: string;
+}
 
 /** One rendered line-group in the session view. */
 export interface TranscriptItem {

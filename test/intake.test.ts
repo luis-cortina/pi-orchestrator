@@ -537,3 +537,28 @@ test("intake: a worker whose PR is merged or closed does not count toward max", 
 		s.cleanup();
 	}
 });
+
+test("intake + worker cap (real manager): intake workers fill maxWorkers, the next issue waits without backoff and is spawned once a slot frees", async () => {
+	const s = await setup();
+	try {
+		s.m.setMaxWorkers(2);
+		const manual = await s.m.spawn({ name: "by hand", prompt: "t" }); // a non-intake worker shares the cap
+		s.gh.issues = [issue(1), issue(2), issue(3)];
+		await s.intake.pollOnce();
+		const linked = () => s.registry.all().filter((r) => r.issue && !r.terminated).map((r) => r.issue!.number);
+		assert.deepEqual(linked(), [1], "one slot left: #1 spawned");
+		assert.match(s.intake.report(), /#2 waiting: worker cap reached/);
+		assert.doesNotMatch(s.intake.status(), /backing off/);
+		assert.equal(s.m.occupied(), 2, "the intake worker counts toward maxWorkers");
+		await assert.rejects(s.m.spawn({ name: "x", prompt: "t" }), (e: Error & { code?: string }) => e.code === "capacity");
+		await s.intake.pollOnce();
+		assert.deepEqual(linked(), [1], "still full: nothing more");
+		assert.equal(s.registry.all().filter((r) => r.issue?.number === 2).length, 0, "a refused spawn creates no record for its issue");
+		await s.m.kill(manual.id);
+		await s.intake.pollOnce();
+		assert.deepEqual(linked(), [1, 2], "a slot freed: the waiting issue is spawned");
+		assert.match(s.intake.report(), /#3 waiting: worker cap reached/);
+	} finally {
+		s.cleanup();
+	}
+});

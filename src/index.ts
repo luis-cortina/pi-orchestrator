@@ -482,7 +482,7 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 
 	pi.registerCommand("orchestrator", {
 		description:
-			"Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover | merge <id> | default on|off | intake [poll|retry <n>]",
+			"Orchestrator mode: on | off | status | spawn <name> <prompt> | send <id> <msg> | kill | restore | rename | cleanup | config | rollover [<id>] | merge <id> | default on|off | intake [poll|retry <n>]",
 		getArgumentCompletions: (prefix) => {
 			const subs = ["on", "off", "status", "spawn", "send", "kill", "restore", "rename", "cleanup", "config", "rollover", "merge", "default", "intake"];
 			const items = subs.filter((s) => s.startsWith(prefix.trim())).map((s) => ({ value: s, label: s }));
@@ -574,10 +574,17 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 							return;
 						}
 						break;
-					case "rollover":
+					case "rollover": {
+						// `rollover <id>`: a durable worker, now (manual retry of a failing rollover)
+						if (rest[0]) {
+							say(await m.rolloverWorker(rest[0]));
+							break;
+						}
 						replaced = true;
-						say(await orchChat.rollover(ctx));
+						const said = await orchChat.rollover(ctx);
+						if (said) say(said);
 						break;
+					}
 					case "off":
 						cancelDefault?.();
 						say(m.active ? deactivate() : "orchestrator mode is already off");
@@ -661,11 +668,11 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 							break;
 						}
 						const usage =
-							"usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | autoMerge on|off | requireCi on|off | ciGrace <seconds> | intake on|off|label <name|none>|assignee <login|@me|*|none|any>|max <n> | notify on|off|command <cmd>|command off | autoReview on|off | reviewRounds <n>]";
+							"usage: /orchestrator config [autoRestore on|off | runtime durable|classic | rolloverAt <percent> | autoMerge on|off | requireCi on|off | ciGrace <seconds> | intake on|off|label <name|none>|assignee <login|@me|*|none|any>|max <n> | notify on|off|command <cmd>|command off | autoReview on|off | reviewRounds <n> | maxWorkers <n> | stuckAfter <minutes>|off]";
 						if (!key) {
 							const review = reviewer ? `\nautoReview ${reviewer.enabled ? "on" : "off"}\nreviewRounds ${reviewer.rounds}` : "";
 							say(
-								`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%\nautoMerge ${st.autoMerge ? "on" : "off"}\nrequireCi ${st.requireCi ? "on" : "off"}\nciGrace ${m.ciPolicy().graceSec}s${review}`,
+								`autoRestore ${st.autoRestore ? "on" : "off"}\nruntime ${st.runtime} (new workers)\nrolloverAt ${st.rolloverAt}%\nautoMerge ${st.autoMerge ? "on" : "off"}\nrequireCi ${st.requireCi ? "on" : "off"}\nciGrace ${m.ciPolicy().graceSec}s\nmaxWorkers ${st.maxWorkers}\nstuckAfter ${st.stuckAfter ? `${st.stuckAfter} min` : "off"}${review}`,
 							);
 							break;
 						}
@@ -705,6 +712,15 @@ export default function orchestratorExtension(pi: ExtensionAPI, opts: ExtensionO
 							const n = Number(String(value ?? "").replace(/%$/, ""));
 							m.setRolloverAt(n);
 							say(`rolloverAt ${n}%`);
+						} else if (key === "maxWorkers") {
+							const n = Number(value);
+							m.setMaxWorkers(n);
+							say(`maxWorkers ${n}`);
+						} else if (key === "stuckAfter") {
+							const n = value === "off" ? 0 : Number(String(value ?? "").replace(/m(in)?$/, ""));
+							if (value === undefined) throw new Error(usage);
+							m.setStuckAfter(n);
+							say(`stuckAfter ${n ? `${n} min` : "off"}`);
 						} else throw new Error(usage);
 						break;
 					}

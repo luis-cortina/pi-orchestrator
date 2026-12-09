@@ -34,13 +34,14 @@ Pull-request tracking needs the [GitHub CLI](https://cli.github.com) (`gh`) on `
 | `/orchestrator` | toggle the mode for this pi session (turning it on continues the latest orchestrator chat) |
 | `/orchestrator on` / `off` | switch it on / off (off restores the previous tool set; workers keep running) |
 | `/orchestrator rollover` | start a new orchestrator chat from a handoff note now (see Orchestrator chats) |
+| `/orchestrator rollover <id>` | roll a durable worker's context over to a handoff note now (manual retry of a failing rollover) |
 | `/orchestrator status [all]` | table of workers (`all` includes terminated ones), whether the default is on and why the mode is (not) on |
 | `/orchestrator default [on\|off]` | show or change whether the mode turns on when pi starts (global, see [Default mode](#default-mode)) |
 | `/orchestrator spawn "<name>" <prompt>` | spawn a worker yourself |
 | `/orchestrator send <id> <message>` | type to a worker (delivered unframed, like the session view) |
 | `/orchestrator kill <id>` / `restore <id>` / `rename <id> <name>` / `cleanup [--dry-run]` | |
 | `/orchestrator merge <id> [squash\|merge\|rebase]` | merge a worker's PR when its merge gate is ready (as `orch_merge`) |
-| `/orchestrator config [autoRestore on\|off \| runtime durable\|classic \| rolloverAt <percent> \| autoMerge on\|off \| requireCi on\|off \| ciGrace <seconds> \| autoReview on\|off \| reviewRounds <n>]` | show or change settings (persisted in `registry.json` for the repo) |
+| `/orchestrator config [autoRestore on\|off \| runtime durable\|classic \| rolloverAt <percent> \| autoMerge on\|off \| requireCi on\|off \| ciGrace <seconds> \| autoReview on\|off \| reviewRounds <n> \| maxWorkers <n> \| stuckAfter <minutes>\|off]` | show or change settings (persisted in `registry.json` for the repo) |
 | `/orchestrator config intake [on\|off \| label <name\|none> \| assignee <login\|@me\|*\|none\|any> \| max <n>]` | issue intake settings (see Issue intake) |
 | `/orchestrator config notify [on\|off \| command <shell command> \| command off]` | human escalation settings (see Human escalation) |
 | `/orchestrator intake [poll \| retry <n>]` | what issue intake has seen (issue → worker, skipped with the reason, waiting, failed); `poll` runs a poll now; `retry` releases issue `n` (see Issue intake) |
@@ -112,6 +113,52 @@ only the process that owns the repository restores anything. If pi died without 
 (killed, crashed), the next owner treats the workers it left running as interrupted too.
 `/orchestrator config autoRestore off` turns this off (the markers are kept; `orch_restore` continues an
 interrupted worker the same way).
+
+### Guardrails
+
+- **Worker cap.** At most `maxWorkers` workers (default 4) run at once in the pi process: running and
+  starting sessions and restores in progress count; exited and terminated workers, and the automatic
+  reviewer's sessions, do not.
+  `orch_spawn` (and `/orchestrator spawn`) past the cap fails before anything is created, with an error
+  whose `code` is `"capacity"`: `cannot spawn a worker: 4 workers already running (maxWorkers 4). Kill a
+  finished worker …`. A manual `orch_restore` past the cap fails the same way. An automatic restore starts
+  only as many interrupted workers as there are free slots, in dashboard order. The rest keep their
+  interruption marker, so the queue survives a restart. The restore notice names them (`… wait for a free
+  worker slot (maxWorkers 4)`), and they come back by themselves as slots free up (a kill, a worker that
+  exits, a higher cap). A durable worker that waits for a slot is held when the store opens rather than
+  resumed headless, and is continued with the continuation message when its turn comes.
+  `/orchestrator config maxWorkers <n>` changes the cap.
+- **Stuck and idle detection.** While the mode is on, a worker is treated as stuck after `stuckAfter`
+  minutes (default 10; `off` or `0` disables it) in two cases. Either it is running and shows no progress
+  (no model output, tool call or report), or it sits idle without reporting `done` or `needs_input` since
+  the orchestrator (or a peer) last gave it work. A worker with a tool call in flight is never counted as
+  stalled, so long builds and test runs are fine. First the worker gets one nudge, as AO does (`[from
+  orchestrator system] … Report your status now with orch_report …`). If nothing changes for another
+  `stuckAfter`, it is flagged: the dashboard shows `! Stuck` and the orchestrator gets one `[stuck]`
+  report. Each episode gets one nudge and one report. The episode is kept in `registry.json`, so a reload
+  does not nudge again. It ends with any report or new work from the orchestrator; a "no progress"
+  episode also ends with model output or a tool call. Workers waiting on input, and workers that were
+  never given work, are left alone.
+- **Rollovers that keep failing** (a worker's or the orchestrator chat's handoff note, or the switch to
+  the new chat) are retried with a backoff of 1, 2 and 4 minutes, at the next settle after the wait.
+  After 4 failed attempts, automatic retries stop. The human gets one notice for the first failure
+  (with the error), one when retries stop, and, for a worker, one when a retry succeeds. Nothing is
+  shown for the attempts in between. `/orchestrator rollover` (orchestrator) or
+  `/orchestrator rollover <id>` (durable worker) retries by hand and starts the backoff over. The
+  backoff is persisted (worker: `rolloverRetry` in `registry.json`; orchestrator: the chat's row in
+  `orchestrator.sqlite`), so it survives `/reload` and restarts.
+- **Repository ownership and PID reuse.** The owner record in `registry.json` holds the owner's pid and
+  its process start time, both on the wall clock and in seconds since boot. A recorded owner counts as
+  dead when its pid is gone, or when the process with that pid started at another time by both measures
+  (from `ps -o etime`, with 10 s tolerance). A crashed owner whose pid now belongs to an unrelated
+  process therefore no longer blocks a new orchestrator. A wall-clock step changes at most one of the
+  two measures, so it never makes a live owner look dead. If the start time cannot be read, or the
+  record has none (written before this change), the pid alone decides.
+- **Mode off or shutdown while a worker starts.** `/orchestrator off` keeps the claim while any worker
+  is still starting, so the new worker ends up recorded in `registry.json` and keeps running like the
+  others. If the repository was released or taken over while the session started, the session is
+  stopped and the spawn fails, leaving the worktree to the new owner. A shutdown waits for spawns and
+  manual restores in progress, then marks and stops their workers like the rest.
 
 ### Durable workers (SQLite)
 
@@ -193,7 +240,8 @@ linked to the old one as its parent) starts from that note. The old chat stays a
   pi switches to it. If pi dies in between, the next start finishes the rollover from the stored note. If
   the new chat never reached the disk (pi saves a session after its first message), it is created again
   from its note.
-  A rollover that failed or was cancelled is retried at the end of the next turn from the same note.
+  A rollover that failed or was cancelled is retried from the same note at the end of a later turn,
+  with a backoff and a cap (see Guardrails).
 - **Always the latest chat.** `/orchestrator` and `/orchestrator on` in any other pi session of the repo,
   for example a plain `pi` after a restart, switch to the latest orchestrator chat and turn the mode on
   there, even if it had been turned off in it. Ownership is checked first: while another live pi process is
@@ -458,6 +506,8 @@ The human (not the orchestrator) is told when something needs them:
 
 - a worker reports `needs_input`;
 - a worker reports `stuck`, or its PR ran out of repair budget (the `[stuck]` repair-budget report above);
+- stuck detection flags a worker (see Guardrails; once per episode), or a worker's rollover gives up after
+  its retries (once per give-up);
 - a worker's open PR becomes ready to merge (`pr.gate.ready`, set by the merge gate), once per PR head. With
   `autoMerge on` the PR is the extension's to merge: nothing is sent while the automatic merge of that head is
   pending or running, a PR merged automatically never notifies, and if the automatic merge fails (the PR is
